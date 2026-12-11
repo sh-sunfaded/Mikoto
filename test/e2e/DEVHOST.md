@@ -48,7 +48,7 @@ unshare 方式 (手軽。NixOS は非特権ユーザ名前空間がデフォル�
 
     BIN=$(find target -type f -perm -u+x -not -path '*classes*' -not -name '*.o' | head -1)
     clang -O0 -g -o /tmp/leaky test/fixtures/leaky.c
-    ./test/e2e/run-e2e.sh "$BIN" /tmp/leaky        # 中で sudo unshare 起動〜probe/trend/scan〜片付けまでやる
+    bash test/e2e/run-e2e.sh   # 実行ビット無くても動くよう bash 経由で "$BIN" /tmp/leaky        # 中で sudo unshare 起動〜probe/trend/scan〜片付けまでやる
 
 手動でやる場合 (sudo は secure_path で PATH を落とすので `sudo env PATH="$PATH"` で回す):
 
