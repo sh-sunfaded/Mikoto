@@ -33,6 +33,7 @@ boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
                             # 必ず shutdown してから起動し直す (でないと gc/gc.h not found が消えない)
     sbt nativeLink          # -> target/out/native0.5/scala-3.9.0/mikoto/mikoto (単一ネイティブバイナリ)
                             # ※sourceGenerators が clang -target bpf で memleak.bpf.c を .o 化して埋め込むので nix shell の clang が必須
+                            # ※nix の wrapped clang が --target bpf を拒否する場合は nixpkgs#llvmPackages.clang-unwrapped を追加 (build.sbt は clang → clang-unwrapped の順に試す)
                             # (sbt 2 + SN 0.5 系の出力パス。面倒なら: BIN=$(find target -type f -perm -u+x -not -path '*classes*' -not -name '*.o' | head -1)   #リンク済み実行ファイルを直接特定 (名前は sbt 'show Compile/nativeLink' でも確認可))
 
 ## 2. 故意リークプロセスの準備
