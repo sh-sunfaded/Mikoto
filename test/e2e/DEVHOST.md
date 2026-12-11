@@ -129,3 +129,13 @@ BPF は malloc/calloc/realloc の 3uprobe 対応に拡張済み (on_malloc/on_ca
 
     # 実機の非リークプロセス (niri) は今度は Clean か、あってもごく小さい findings のはず
     sudo env PATH="$PATH" "$BIN" scan --pid "$(pgrep -n -x niri)"
+
+## 9. 全プロセス一括スキャン (2026-12-12 追加)
+
+`scan` に `--pid` を付けないと全プロセス対象になる (内部は config pid=0 = フィルタ無効)。
+スタック還元は `/proc/*/maps` を走査して caller を含むマッピングを探す方式 (出力に pid= が付く)。
+
+    sudo env PATH="$PATH" "$BIN" scan > /tmp/scan-all.txt 2>&1; echo "exit=$?"
+    grep -E "総合判定|pid=|sizeBytes" /tmp/scan-all.txt | head -20
+
+拡張e2e にも case G (scan-all で leaky 検出) を追加済み。期待: 結果 PASS=15 FAIL=0。
