@@ -29,7 +29,7 @@ boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
                             # 古いサーバは起動時の環境変数 (CPATH/LIBRARY_PATH) を引きずるので
                             # 必ず shutdown してから起動し直す (でないと gc/gc.h not found が消えない)
     sbt nativeLink          # -> target/out/native0.5/scala-3.9.0/mikoto/mikoto-out (単一ネイティブバイナリ)
-                            # (sbt 2 + SN 0.5 系の出力パス。面倒なら: BIN=$(find target -name '*-out' -type f | head -1)   # sbt2+SN0.5 の出力 (target/out/native0.5/scala-3.9.0/mikoto/mikoto-out 等))
+                            # (sbt 2 + SN 0.5 系の出力パス。面倒なら: BIN=$(find target -type f -perm -u+x -not -path '*classes*' -not -name '*.o' | head -1)   #リンク済み実行ファイルを直接特定 (名前は sbt 'show Compile/nativeLink' でも確認可))
 
 ## 2. 故意リークプロセスの準備
 
@@ -46,7 +46,7 @@ unshare 方式 (手軽。NixOS は非特権ユーザ名前空間がデフォル�
 
 ## 4. ホスト側から mikoto で検査
 
-    BIN=$(find target -name '*-out' -type f | head -1)   # sbt2+SN0.5 の出力 (target/out/native0.5/scala-3.9.0/mikoto/mikoto-out 等)
+    BIN=$(find target -type f -perm -u+x -not -path '*classes*' -not -name '*.o' | head -1)   #リンク済み実行ファイルを直接特定 (名前は sbt 'show Compile/nativeLink' でも確認可)
     "$BIN" probe
     sudo "$BIN" trend --pid $(pgrep -n leaky) --duration 10
     sudo "$BIN" scan  --pid $(pgrep -n leaky)
