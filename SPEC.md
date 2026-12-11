@@ -148,3 +148,8 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - e2e 検収合格 (trend/scan ともに DefinitelySuspect + exit 1、stack に leaky.c の malloc 行)
 - libbpf 直叩き本実装完了: memleak.bpf.c をビルド時に clang -target bpf で .o 化し単一バイナリへ埋め込み (build.sbt の compileBpfObj)、uprobe は caller-PC ごとの sum 集計 + config map の pid フィルタ。bpftrace はフォールバック
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま
+
+
+### 2026-12-12 更新: libbpf 直叩き e2e 検収完了 (6d0b101)
+- devhost 実機 e2e で scan が libbpf 直叩きパスで leaky.c:18 (main) を検出 (DefinitelySuspect, exit=1)。bpftrace フォールバックには落ちていない
+- 罠の記録: helper 109 は send_signal (probe_read_user は 112、GPL-only のため BPF LICENSE=GPL)、bpf_object__open_buffer は nixpkgs libbpf で削除済み (open_mem 使用)、attach_uprobe 第3引数は pid (0だと自プロセス)、nm -D は @@VERSION 付き、sbt 2.x は nativeConfig をディスクキャッシュするので最特定スコープ設定+rm -rf target が必要
