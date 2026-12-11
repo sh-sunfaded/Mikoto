@@ -1,6 +1,6 @@
 # Mikoto 仕様書 v0.1
 
-- 版: v0.1 (2026-12-11 初版)
+- 版: v0.1 (2026-12-11 初版、2026-12-12 大改訂あり §11 参照)
 - 正本: このファイル (repo直下の SPEC.md)
 - 関連: 分析レポートは別途 (memleak-tool-gap-analysis キャンバス)
 
@@ -41,15 +41,17 @@
 - `Channels.newReader` の read が EOF で -1 を返さないバグあり (#5355) → ストリーム系も信用せず read ループ
 - 子プロセスは posixlib の posix_spawn (0.5.10 で Issue 8 準拠) + waitpid。ProcessBuilder は不採用
 - bpftrace の `-f json` は stdout に非JSON警告が混ざることあり (#5375) → stderr 捨てて `{` で始まる行だけパース
+- **埋め込みバイト列の 64KB 罠**: 生成ソースの単一 `Array[Byte](...)` リテラルは `<clinit>` が 64KB メソッド制限を超えて `Method too large` になる。build.sbt の compileBpfObj は 8192バイトごとのチャンクメソッドに分割してから連結する
+- **Scala のブロックコメント内に `*/` を含む文字列は書けない**: `/proc/*/maps` 等を doc コメントに書くと unclosed comment になる (`//` 行コメントなら可)
 
 ## 4. 全体構造
 
 ```
-cli (main: probe / scan --pid / trend --pid --duration / report / version)
- └─ judge/   Theil-Sen 傾き on RssAnon、anon/private 切り分け、reachability verdict
+cli (main: probe / scan [--pid] / trend --pid --duration / report / version)
+ └─ judge/   Theil-Sen 傾き on RssAnon、reachability verdict
  └─ detect/  Detector trait 背後に eBPF / kmemleak / smaps-trend を束ねるフォールバックチェーン
  └─ probe/   capability receipt (Env 構造体)
- └─ posix/   FFI 層。OS への唯一の入口。posixlib 優先 + 不足分のみ自前 @extern
+ └─ posix/   FFI 層。OS への唯の入口。posixlib優先 + 不足分のみ自前 @extern
 ```
 
 依存はこの順 (cli が judge に依存し、最終的に posix に依存)。実行順は probe が最初。
@@ -58,11 +60,11 @@ cli (main: probe / scan --pid / trend --pid --duration / report / version)
 
 ```scala
 enum Verdict:
-  case DefinitelySuspect, IndirectlySuspect, PossiblySuspect, Reachable, Clean
+  case DefinitelySuspect, IndirectlySuspect, PossiblySuspect, StillReachable, Clean
 
 final case class Finding(
   detector: String,          // "ebpf-memleak" | "kmemleak" | "smaps-trend"
-  kind: String,              // "alloc-stack" | "kernel-object" | "trend"
+  kind: String,              // "outstanding-alloc" | "kernel-object" | "trend"
   sizeBytes: Long,
   stack: Vector[String],
   verdict: Verdict,
@@ -70,14 +72,9 @@ final case class Finding(
   sampledAtEpochMs: Long
 )
 
-final case class Env(
-  kernel: String,
-  hasBtf: Boolean,
-  capsEff: Set[String],
-  kmemleakAvailable: Boolean,
-  unprivilegedBpfDisabled: Int,
-  externalTools: Set[String] // PATH 走査で見つかったコマンド (bpftrace 等)
-)
+enum Target:
+  case Pid(n: Int)
+  case AllProcesses          // scan --pid 無し。config pid=0 = フィルタ無効
 
 trait Detector:
   def name: String
@@ -102,10 +99,23 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 | コマンド | 動作 | 終了コード |
 |---|---|---|
 | `mikoto probe` | capability receipt を JSON で出力 | 0 |
-| `mikoto scan --pid N` | 有効な Detector を走らせ Finding 一覧を出力 | 0=リークなし 1=疑いあり 2=エラー |
+| `mikoto scan --pid N` | 指定プロセスをスキャン | 0=リークなし 1=疑いあり 2=エラー |
+| `mikoto scan` | **全プロセス一括スキャン** (--pid 無し) | 同上 |
 | `mikoto trend --pid N --duration T` | T秒間 smaps_rollup/PSI をサンプリングし Theil-Sen 傾きを判定 | 同上 |
 | `mikoto report` | 直近の結果を Markdown+JSON で統合レポート出力 | 0 |
 | `mikoto version` | 版を出力 | 0 |
+
+### 5.1 eBPF memleak 検出方式 (未開放 outstanding 方式、2026-12-12 改訂)
+
+- libc の `malloc`/`calloc`/`realloc` に entry uprobe + uretprobe、`free` に uprobe を attach (libbpf 直叩き。uretprobe は `bpf_program__attach_uprobe` の retprobe=1、または UprobeOpts の `_4` フラグ)
+- entry で要求サイズと呼び出し元リターンアドレス ([sp] の値、helper 112 = `bpf_probe_read_user`) を pending map (key=pid_tgid) へ保存
+- uretprobe で返り値 ptr (ax) が非0なら allocs map (key=ptr, value=`struct alloc_info {size, caller, oldptr}`) へ記録。realloc は旧 ptr も削除
+- `free` で allocs から delete。スキャン窓 (5秒) 後に残ったもの = 未開放 = リーク候補
+- ユーザランド側は allocs を読み、caller ごとに size を集約し、64KiB 未満は in-flight ノイズとして捨てる (ノイズ床。niri 実機検証で決定)
+- 旧「呼び出し元ごとの要求バイト総和 (gross)」方式は実プロセスで誤検出 (niri で 12.4MB/5s) したため廃止
+- pid フィルタ: config map の pid (0 = 全プロセス)。uprobe attach は pid=-1 (全プロセス) 固定で、BPF 側で絞る
+- シンボル還元: pid 指定時は exe ベース (maps の offset 0 行) から vaddr = caller - base - 1 を addr2line へ。全プロセス時は全 pid の maps を走査して caller を含むマッピングを探し (vaddr = addr - start + offset)、`/proc/<pid>/exe` を優先して addr2line にかける ((deleted) 対策)
+- libc パス解決: maps の「ファイル名が libc で始まる行」だけを採用 (nix store のディレクトリ名 `glibc-2.44-57` に釣られて libpthread を誤認する罠あり、2026-12-12 修正)
 
 ## 6. 権限設計
 
@@ -125,13 +135,15 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - **LGPL-3.0-only** (LICENSE ファイル全文)。scala-linear / ai-terminal-mcp と統一
 - 2026-12-11 本人指示「MPLになってるのは間違い」→ MPL は採用しない。repo作成時にMPL-2.0が勝手についてくる場合はLGPL-3.0-onlyで差し替える (scala-linearと同じ運用)
 - リンクするCライブラリのライセンス: libbpf=BSD-2-Clause側、zstd=BSD-3-Clause側、elfutils=LGPL-3.0+側、zlib=zlibライセンス。NOTICE同梱はリリース前の未決
+- BPF オブジェクトの LICENSE は `GPL` (probe_read_user が gpl_only のため。バイナリ全体の LGPL とは別物)
 
 ## 9. テスト戦略 (2026-12-11 本人指示: 実機で仮想環境を立てて故意リークを検出する形が正本)
 
 - ユニット: MUnit/ScalaCheck (-Xfatal-warnings、sealed/enum網羅性)
-- **e2e (正本)**: 実機 devhost (NixOS) 上で仮想環境 (systemd-nspawn または unshare で名前空間隔離) を立て、その中で故意にメモリリークするテストプロセス (`test/fixtures/leaky.c` を clang でビルド) を走らせ、ホスト側から `mikoto scan/trend` を実行して検出できることを実機検収する
-- 検収基準: レポートの verdict が DefinitelySuspect 以上、stack に leaky.c の malloc 行が出ること
-- 手順書: `test/e2e/DEVHOST.md`、雛形スクリプト: `test/e2e/run-e2e.sh`
+- **e2e (正本)**: 実機 devhost (NixOS) 上で仮想環境 (unshare で名前空間隔離) を立て、その中で故意にメモリリークするテストプロセス (`test/fixtures/*.c` を clang でビルド) を走らせ、ホスト側から `mikoto scan/trend` を実行して検出できることを実機検収する
+- 検収基準: レポートの verdict が DefinitelySuspect 以上、stack に leaky.c の malloc 行が出ること、exit=1
+- 手順書: `test/e2e/DEVHOST.md`、正本ランナー: `test/e2e/run-e2e.sh`、拡張スイート: `test/e2e/run-e2e-extended.sh` (7ケース15チェック: malloc/calloc リーク、clean、pid フィルタ、存在しない pid、非特権 probe、全プロセス一括 scan。2026-12-12 時点 PASS=15 FAIL=0)
+- 実機 (名前空間なし) でも検証済み: 非リークの niri は Clean exit=0、leaky は leaky.c:18 を指して DefinitelySuspect exit=1、scan-all は pid 付きで検出
 - このサンドボックス環境 (Debianコンテナ、JVM/clang無、ネット隔離) ではビルドも仮想環境も不可のため、ビルドとe2eは devhost で実施する
 
 ## 10. 未決
@@ -143,13 +155,11 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 5. trend サンプルの judge への受け渡し (Finding埋め込み vs 別チャネル)
 6. CLIコマンド名の最終形 (`mikoto` で確定か)
 
-## 11. 実装状況 (2026-12-11)
+## 11. 実装状況
 
-- e2e 検収合格 (trend/scan ともに DefinitelySuspect + exit 1、stack に leaky.c の malloc 行)
-- libbpf 直叩き本実装完了: memleak.bpf.c をビルド時に clang -target bpf で .o 化し単一バイナリへ埋め込み (build.sbt の compileBpfObj)、uprobe は caller-PC ごとの sum 集計 + config map の pid フィルタ。bpftrace はフォールバック
+- 2026-12-11: e2e 検収合格 (trend/scan ともに DefinitelySuspect + exit 1、stack に leaky.c の malloc 行)
+- 2026-12-12: libbpf 直叩き本実装 e2e 完了 (6d0b101)。罠: helper 109 は send_signal (probe_read_user は 112、GPL-only → BPF LICENSE=GPL)、bpf_object__open_buffer は nixpkgs libbpf で削除済み (open_mem)、attach_uprobe 第3引数は pid (0だと自プロセス、-1で全プロセス)、nm -D は @@VERSION 付き (@以降 strip)、sbt 2.x は nativeConfig をディスクキャッシュするので最特定スコープ設定 + rm -rf target が必要
+- 2026-12-12: **未開放 (outstanding) 方式へ全面改訂** (c426137〜3da59b3): entry/uretprobe で ptr 記録、free で削除、caller 集約 + 64KiB ノイズ床。gross 方式は実機 niri で 12.4MB/5s の誤検出が出たため廃止。実機検証: niri=Clean exit=0、leaky=DefinitelySuspect exit=1 (sizeBytes=5242880, leaky.c:18)
+- 2026-12-12: **全プロセス一括スキャン実装** (67fec76〜b79bf52): `scan` に --pid 無しで Target.AllProcesses (config pid=0)、シンボル還元は全 pid の maps 走査 + /proc/<pid>/exe 優先。拡張e2e PASS=15 FAIL=0、実機 scan-all で pid 付き検出を確認
+- 2026-12-12: 罠追加 — 埋め込み .o 肥大で単一 Array リテラルが 64KB <clinit> 制限に引っかかる → 8192B チャンク分割メソッド方式 (9f4fcd4)。doc コメント内の `/proc/*/maps` が `*/` で unclosed comment (b79bf52 で修正)。libc 誤認 (glibc ディレクトリ名に釣られ libpthread 採用) はファイル名ベース判定で修正 (74d1e91)
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま
-
-
-### 2026-12-12 更新: libbpf 直叩き e2e 検収完了 (6d0b101)
-- devhost 実機 e2e で scan が libbpf 直叩きパスで leaky.c:18 (main) を検出 (DefinitelySuspect, exit=1)。bpftrace フォールバックには落ちていない
-- 罠の記録: helper 109 は send_signal (probe_read_user は 112、GPL-only のため BPF LICENSE=GPL)、bpf_object__open_buffer は nixpkgs libbpf で削除済み (open_mem 使用)、attach_uprobe 第3引数は pid (0だと自プロセス)、nm -D は @@VERSION 付き、sbt 2.x は nativeConfig をディスクキャッシュするので最特定スコープ設定+rm -rf target が必要
