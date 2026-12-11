@@ -20,8 +20,9 @@ object SmapsTrend extends Detector:
       val ys = samples.map(_._2.toDouble)
       val slope = mikoto.judge.Judge.theilSenSlope(xs, ys)
       val total = ys.last - ys.head
-      val churn = (0 until ys.size - 1).map(i => math.max(0.0, ys(i + 1) - ys(i))).sum
-      val residual = total - churn
+      // RSSスナップショットだけではchurn(後で解放された一時分)は観測できない。
+      // リーク候補は純増分 total そのものとする (churnで相殺すると単調増加で0になる)
+      val residual = total
       val verdict =
         if slope > 1024.0 && residual > 1024.0 * 1024.0 then Verdict.DefinitelySuspect
         else if slope > 256.0 && residual > 256.0 * 1024.0 then Verdict.IndirectlySuspect
