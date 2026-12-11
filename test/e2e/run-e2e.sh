@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
-# run-e2e.sh — e2e 雛形。実機 devhost で DEVHOST.md と併せて使う。
-# 使い方: sudo ./test/e2e/run-e2e.sh <mikoto-binary> <leaky-binary>
+# run-e2e.sh — e2e 正本ランナー (devhost実機専用。NixOSでは非特権userns無効なので内部でsudoを使う)
+# 使い方: ./test/e2e/run-e2e.sh <mikoto-binary> <leaky-binary>   (nix shell 内で実行すると bpftrace も検出される)
 set -euo pipefail
 
 MIKOTO="${1:?mikoto バイナリのパス}"
 LEAKY="${2:?leaky バイナリのパス}"
-
 DUR="${DURATION:-10}"
 
-"$LEAKY" &
-LPID=$!
-trap 'kill $LPID 2>/dev/null || true' EXIT
+cleanup() { sudo pkill -f "$(basename "$LEAKY")" 2>/dev/null || true; }
+trap cleanup EXIT
+
+# 仮想環境 (PID名前空間) で故意リークプロセスを起動
+sudo unshare --fork --pid --mount-proc "$LEAKY" &
 sleep 2
+LPID=$(pgrep -n -f "$(basename "$LEAKY")")
+echo "leaky pid=$LPID"
 
 echo "== probe =="
 "$MIKOTO" probe || true
+
 echo "== trend (${DUR}s) =="
-"$MIKOTO" trend --pid "$LPID" --duration "$DUR" || rc=$?
-echo "trend exit code: ${rc:-0}"
+# sudo は secure_path で PATH を落とすので env 経由で PATH を渡す (bpftrace検出のため)
+sudo env PATH="$PATH" "$MIKOTO" trend --pid "$LPID" --duration "$DUR" || echo "trend exit=$?"
+
 echo "== scan =="
-"$MIKOTO" scan --pid "$LPID" || rc2=$?
-echo "scan exit code: ${rc2:-0}"
+sudo env PATH="$PATH" "$MIKOTO" scan --pid "$LPID" || echo "scan exit=$?"
