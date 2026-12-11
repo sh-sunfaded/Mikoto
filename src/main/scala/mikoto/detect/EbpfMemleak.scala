@@ -1,18 +1,22 @@
 package mikoto.detect
 
-import mikoto.posix.Posix
+import scala.scalanative.unsafe.*
+import scala.scalanative.unsigned.*
+import mikoto.posix.{Posix, Libbpf, UprobeOpts}
 import mikoto.probe.Env
 
 /** ユーザランドヒープリーク検出。
-  * 第一: libbpf 直叩き (memleak.bpf.c をロード)。現状スタブ。
-  * フォールバック: bpftrace 子プロセスで malloc の「呼び出し元リターンアドレス」だけをキーに
-  *   sum(arg0) を集計し、/proc/<pid>/maps の exe ベース + addr2line でファイル:行に還元する。
-  *   スタック全体 (ustack) を map キーにすると、カーネルのスタック写像の都合で
-  *   map_update_elem が E2BIG ("Argument list too long") になる環境があるため不使用。
-  * uprobe 先は /proc/<pid>/exe ではなく libc (malloc は libc 側) — /proc/<pid>/maps から解決する。
-  * uprobe には pid フィルタを付け、対象プロセスの malloc だけを集計する (全プロセスだと無関係なキーだらけになる)。 */
+  * 第一: libbpf 直叩き。ビルド時に単一バイナリへ埋め込んだ memleak.bpf.o を bpf_object__open_buffer で開き、
+  *   uprobe を libc の malloc に attach する。BPF 側で「呼び出し元リターンアドレスごとの sum(arg0)」を
+  *   HASH map に集計させ、スキャン窓の最後にユーザランドから map を読み出す。対象 pid は config map 経由で渡す。
+  * フォールバック: bpftrace 子プロセス (同じ caller-PC 集計を bpftrace にやらせる)。
+  *   スタック全体 (ustack) を map キーにすると map_update_elem が E2BIG になる環境があるため不使用。
+  * uprobe 先は libc (malloc は libc 側) — /proc/<pid>/maps から解決する。 */
 object EbpfMemleak extends Detector:
   def name = "ebpf-memleak"
+
+  /** libbpf経由のスキャン窓 (bpftrace フォールバックの interval:s:5 と同じ長さ)。 */
+  private val ScanWindowMs = 5000L
 
   def available(env: Env) =
     (env.capsEff.contains("CAP_BPF") || env.unprivilegedBpfDisabled == 0) &&
@@ -20,16 +24,120 @@ object EbpfMemleak extends Detector:
 
   def run(env: Env, target: Target): List[Finding] =
     target match
-      case Target.Pid(pid) => runBpftrace(pid)
+      case Target.Pid(pid) =>
+        val lib = runLibbpf(pid, env)
+        if lib.nonEmpty then lib else runBpftrace(pid)
       case Target.AllProcesses => Nil // TODO: 全プロセス版
 
+  // ---- libbpf 直叩き ----
+
+  private def runLibbpf(pid: Int, env: Env): List[Finding] =
+    val can = (env.capsEff.contains("CAP_BPF") || env.unprivilegedBpfDisabled == 0) && env.hasBtf
+    if !can then Nil
+    else
+      (libcPathOf(pid), exeInfoOf(pid)) match
+        case (Some(libc), exeInfo) => Zone.acquire { implicit z => libbpfSession(pid, libc, exeInfo) }
+        case _ => Nil
+
+  private def libbpfSession(pid: Int, libc: String, exeInfo: Option[(String, Long)]): List[Finding] = Zone.acquire { implicit z =>
+    val obj = openEmbedded()
+    if obj == null then Nil
+    else
+      try
+        if Libbpf.bpf_object__load(obj) != 0 then Nil
+        else attachAndCollect(pid, libc, exeInfo, obj)
+      finally
+        Libbpf.bpf_object__close(obj)
+  }
+
+  private def openEmbedded(): Ptr[Byte] = Zone.acquire { implicit z =>
+    val bytes = EmbeddedBpf.memleakBpfO
+    val buf = alloc[Byte](bytes.length)
+    var i = 0
+    while i < bytes.length do
+      buf(i) = bytes(i)
+      i += 1
+    val obj = Libbpf.bpf_object__open_buffer(buf, bytes.length.toUSize, toCString("memleak.bpf.o"))
+    if obj == null || Libbpf.libbpf_get_error(obj) != 0 then null
+    else obj
+  }
+
+  private def attachAndCollect(pid: Int, libc: String, exeInfo: Option[(String, Long)], obj: Ptr[Byte]): List[Finding] = Zone.acquire { implicit z =>
+    val configMap = Libbpf.bpf_object__find_map_by_name(obj, toCString("config"))
+    val allocsMap = Libbpf.bpf_object__find_map_by_name(obj, toCString("allocs"))
+    val prog = Libbpf.bpf_object__find_program_by_name(obj, toCString("on_malloc"))
+    if configMap == null || allocsMap == null || prog == null then Nil
+    else
+      // config[0] = 対象 pid (BPF 側の pid フィルタで使う)
+      val cfgKey = alloc[Int](1)
+      cfgKey(0) = 0
+      val cfgVal = alloc[Long](1)
+      cfgVal(0) = pid.toLong
+      Libbpf.bpf_map_update_elem(Libbpf.bpf_map__fd(configMap), cfgKey.asInstanceOf[Ptr[Byte]], cfgVal.asInstanceOf[Ptr[Byte]], 0.toULong)
+      val link = attachUprobe(prog, libc)
+      if link == null then Nil
+      else
+        try
+          Thread.sleep(ScanWindowMs)
+          readAllocs(Libbpf.bpf_map__fd(allocsMap)).flatMap { case (callerPc, bytes) =>
+            if bytes <= 0 then None
+            else Some(Finding(name, "alloc-caller", bytes, symbolizeStack(exeInfo, callerPc), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis()))
+          }.sortBy(f => -f.sizeBytes)
+        finally
+          Libbpf.bpf_link__destroy(link)
+  }
+
+  /** uprobe attach。まず func_name 指定 (libbpf 1.x) を試し、ダメなら nm で解した malloc オフセット版を使う。 */
+  private def attachUprobe(prog: Ptr[Byte], libc: String): Ptr[Byte] = Zone.acquire { implicit z =>
+    val opts = alloc[UprobeOpts](1)
+    opts.sz = sizeof[UprobeOpts]
+    opts.funcName = toCString("malloc")
+    val link = Libbpf.bpf_program__attach_uprobe_opts(prog, 0, toCString(libc), 0.toULong, opts)
+    if link != null && Libbpf.libbpf_get_error(link) == 0 then link
+    else
+      mallocOffsetOf(libc) match
+        case Some(off) =>
+          val l2 = Libbpf.bpf_program__attach_uprobe(prog, 0, 0, toCString(libc), off.toULong)
+          if l2 != null && Libbpf.libbpf_get_error(l2) == 0 then l2 else null
+        case None => null
+  }
+
+  /** nm -D で libc 内の malloc シンボルのオフセットを解決する。 */
+  private def mallocOffsetOf(libc: String): Option[Long] =
+    Posix.which("nm") match
+      case Some(nm) =>
+        val (rc, out) = Posix.runCaptureStdout(Vector(nm, "-D", "--defined-only", libc))
+        if rc != 0 then None
+        else
+          out.linesIterator.map(_.trim.split("\\s+")).collectFirst {
+            case f if f.length >= 3 && f(2) == "malloc" => java.lang.Long.parseUnsignedLong(f(0), 16)
+          }
+      case None => None
+
+  /** allocs HASH map を総なめして (callerPc -> sumBytes) の一覧を読む。 */
+  private def readAllocs(fd: CInt): List[(Long, Long)] = Zone.acquire { implicit z =>
+    if fd < 0 then Nil
+    else
+      val key = alloc[Long](1)
+      val next = alloc[Long](1)
+      val value = alloc[Long](1)
+      var acc = List.empty[(Long, Long)]
+      var rc = Libbpf.bpf_map_get_next_key(fd, null, next.asInstanceOf[Ptr[Byte]])
+      while rc == 0 do
+        key(0) = next(0)
+        if Libbpf.bpf_map_lookup_elem(fd, key.asInstanceOf[Ptr[Byte]], value.asInstanceOf[Ptr[Byte]]) == 0 then
+          acc = (key(0), value(0)) :: acc
+        rc = Libbpf.bpf_map_get_next_key(fd, key.asInstanceOf[Ptr[Byte]], next.asInstanceOf[Ptr[Byte]])
+      acc
+  }
+
+  // ---- bpftrace フォールバック ----
+
   private def runBpftrace(pid: Int): List[Finding] =
-    // TODO: libbpf 直叩き本実装 (現状は bpftrace 子プロセスフォールバックのみ)
     (Posix.which("bpftrace"), Posix.which("timeout"), libcPathOf(pid), exeInfoOf(pid)) match
       case (Some(bp), Some(to), Some(libc), exeInfo) =>
         // malloc 先頭では [sp] がリターンアドレス。これだけをキーに sum(arg0) を集計する。
-        // pid == <pid> で対象プロセスのみに絞る (uprobe は 기본全プロセス対象のため)。
-        // interval で5秒後に exit するが、暴走対策に timeout 8 でも包む
+        // pid == <pid> で対象プロセスのみに絞る。interval で5秒後に exit、暴走対策に timeout 8 でも包む
         val script =
           "uprobe:" + libc + ":malloc /pid == " + pid + "/ { $c = *((int64 *)reg(\"sp\")); @[$c] = sum(arg0); } " +
           "interval:s:5 { exit(); }"

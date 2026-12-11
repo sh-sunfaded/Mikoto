@@ -2,15 +2,48 @@
 // Scala 3.9 LTS + Scala Native 0.5.13 / sbt 2.1.2
 // 注意: 初回コンパイル検証は devhost (NixOS) 側で実施する (このサンドボックスにはJVM/clangが無い)
 
+import scala.sys.process.Process
 import scala.scalanative.build.GC
 
 ThisBuild / version      := "0.1.0-SNAPSHOT"
 ThisBuild / scalaVersion := "3.9.0"
 
+// memleak.bpf.c を clang -target bpf で .o にコンパイルし、バイト配列として生成 Scala ソースに埋め込む
+// (単一バイナリ配布のため .o はリソースファイルとして配るのではなくバイナリ内に埋め込む)。
+// 実行には BPF バックエンド付き clang が必要 (nix shell の clang でよい)
+val compileBpfObj = taskKey[Seq[File]]("Compile memleak.bpf.c to a BPF object and embed it as a Scala source")
+
 lazy val root = (project in file("."))
   .enablePlugins(ScalaNativePlugin)
   .settings(
     name := "mikoto",
+    compileBpfObj := {
+      val log = streams.value.log
+      val bpfSrc = (Compile / sourceDirectory).value / "main" / "resources" / "bpf" / "memleak.bpf.c"
+      val outDir = target.value / "bpf"
+      outDir.mkdirs()
+      val obj = outDir / "memleak.bpf.o"
+      log.info(s"compiling BPF object: $bpfSrc -> $obj")
+      val rc = Process(Seq("clang", "-target", "bpf", "-O2", "-g", "-c", bpfSrc.getAbsolutePath, "-o", obj.getAbsolutePath))
+        .run(ProcessLogger(log.info(_), log.error(_))).exitValue()
+      if (rc != 0) sys.error("clang -target bpf failed for memleak.bpf.c (clang with BPF backend is required)")
+      val bytes = java.nio.file.Files.readAllBytes(obj.toPath)
+      val sb = new java.lang.StringBuilder
+      sb.append("package mikoto.detect\n\n/** 自動生成: memleak.bpf.c を clang -target bpf で .o 化したバイト列。 */\nobject EmbeddedBpf:\n  val memleakBpfO: Array[Byte] = Array[Byte](")
+      var i = 0
+      while (i < bytes.length) {
+        if (i > 0) sb.append(',')
+        sb.append(bytes(i).toInt)
+        i += 1
+      }
+      sb.append(")\n")
+      val genDir = (Compile / sourceManaged).value / "mikoto" / "detect"
+      genDir.mkdirs()
+      val f = genDir / "EmbeddedBpf.scala"
+      java.nio.file.Files.write(f.toPath, sb.toString.getBytes("UTF-8"))
+      Seq(f)
+    },
+    Compile / sourceGenerators += compileBpfObj.taskValue,
     // GC は boehm 固定 (Immix/Commix のマルチスレッド heap corruption 回避、ai-terminal-mcp と統一)
     // boehm はシステムの libgc (bdwgc) が必要: ヘッダ gc/gc.h と -lgc
     // (nix shell の unwrapped clang は NIX_CFLAGS_COMPILE/NIX_LDFLAGS を読まないので
