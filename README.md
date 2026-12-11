@@ -9,21 +9,34 @@ Linux のメモリリークを、環境に合わせて自動でフォールバ�
 
 ```sh
 mikoto probe                          # この環境で何が使えるか (capability receipt)
-mikoto scan --pid 1234                # 指定PIDのリーク候補をスキャン
-mikoto trend --pid 1234 --duration 60 # 60秒間サンプリングして傾き判定
+mikoto scan --pid 1234                # 指定PIDの未開放アロケーション (リーク候補) をスキャン
+mikoto trend --pid 1234 --duration 60 # 60秒間サンプリングして RssAnon 傾き判定
 mikoto report                         # 直近の統合レポートを出力
+mikoto version
 ```
 
 レポートは Markdown と JSON の両方で出る。終了コードは 0=リークなし、1=リーク疑いあり、2=実行エラー。
 
 ## 検出チェーン
 
-eBPF memleak (libbpf 直叩き優先、bpftrace 子プロセスはフォールバック) → kmemleak → smaps_rollup/PSI 傾き。
+eBPF memleak (libbpf 直叩き優先、bpftrace 子プロセスはフォールバック) → kmemleak → smaps_rollup 傾き。
 どれが使えるかは `mikoto probe` が環境 (カーネルフラグ/BTF/権限/debugfs) から自動判定する。
+
+### eBPF memleak の方式 (未開放 outstanding 方式、2026-12-12改訂)
+
+libc の `malloc` / `calloc` / `realloc` に entry uprobe と uretprobe を、`free` に uprobe を張る。
+
+- entry で要求サイズと呼び出し元リターンアドレスを pending に保存し、uretprobe で返り値 ptr が非0なら `allocs[ptr] = {size, caller}` に記録
+- `free` (と realloc の旧 ptr) で `allocs` から削除
+- スキャン窓 (5秒) の最後に残ったものだけが「未開放 = リーク候補」。caller ごとに集約し、64KiB 未満は in-flight ノイズとして捨てる
+
+以前の「呼び出し元ごとの要求バイト総和 (gross)」方式は、実プロセス (niri) で alloc/free が高速に回るため 12MB/5s の誤検出を出したので廃止。
+
+レポートのスタックには `addr2line` で還元した `ファイル:行 (関数)` と `ptr=0x…` が付く。
 
 ## 権限
 
-eBPF を使うには CAP_BPF + CAP_PERFMON が必要。systemd unit なら:
+eBPF を使うには CAP_BPF (+ CAP_PERFMON) が必要。非特権環境では自動でフォールバックまたは Clean 扱いになる (`probe` で確認できる)。systemd unit なら:
 
 ```ini
 [Service]
@@ -34,11 +47,20 @@ CapabilityBoundingSet=CAP_BPF CAP_PERFMON
 ## ビルド
 
 Scala 3.9 LTS + Scala Native 0.5.13、sbt 2.1.2。詳細は [SPEC.md](SPEC.md) を参照。
+ビルド時に `memleak.bpf.c` を `clang -target bpf` で .o 化してバイナリに埋め込む (BPF バックエンド付き clang が必要)。
 
 ## テスト
 
 CI ではなく **実機 (devhost, NixOS) で仮想環境を立てて、わざとメモリリークを起こさせて検出する** 形を正本とする。
 手順は [test/e2e/DEVHOST.md](test/e2e/DEVHOST.md) を参照。
+
+- `test/e2e/run-e2e.sh` — 正本ランナー (probe/trend/scan の一括検収)
+- `test/e2e/run-e2e-extended.sh` — 拡張スイート 6ケース13チェック (malloc/calloc リーク検出、clean、pid フィルタ、存在しない pid、非特権 probe)。2026-12-12 時点 **PASS=13 FAIL=0** で検収済み
+- 実機 (名前空間なし) でも検証済み: 非リークの niri は Clean exit=0、リークするプロセスは `leaky.c:18` を指して DefinitelySuspect exit=1
+
+## 既知の未対応
+
+- 全プロセス一括スキャン (`Target.AllProcesses`) は未実装 (現在は `--pid` 指定のみ。config の pid を 0 にすれば全プロセス対象になる見込み)
 
 ## ライセンス
 
