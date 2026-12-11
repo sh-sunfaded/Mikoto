@@ -58,12 +58,15 @@ lazy val root = (project in file("."))
     // undefined reference になる)。最も特定なスコープ (Compile / nativeLink / nativeConfig) にも
     // 設定し、LIBRARY_PATH を -L オプションに翻訳して渡す (wrapped clang は NIX_LDFLAGS も
     // 解釈するので DEVHOST.md 側でも NIX_LDFLAGS に -L を入れてある)
-    nativeConfig ~= { c => c.withGC(GC.boehm) },
-    Compile / nativeLink / nativeConfig ~= { c =>
+    // linkingOptions を確実に link へ届けるため、委譲経路に乗るスコープすべてに設定する
+    // (project → Compile → Compile/nativeLink)。LIBRARY_PATH は -L に翻訳して渡す
+    val bpfLinkOpts = {
       val libDirs = sys.env.get("LIBRARY_PATH").toSeq.flatMap(_.split(":").toSeq).filter(_.nonEmpty).distinct
-      c.withGC(GC.boehm)
-       .withLinkingOptions(c.linkingOptions ++ libDirs.map(d => s"-L$d") ++ Seq("-lgc", "-lbpf", "-lelf", "-lz", "-lzstd"))
-    },
+      libDirs.map(d => s"-L$d") ++ Seq("-lgc", "-lbpf", "-lelf", "-lz", "-lzstd")
+    }
+    nativeConfig ~= { c => c.withGC(GC.boehm).withLinkingOptions(c.linkingOptions ++ bpfLinkOpts) },
+    Compile / nativeConfig ~= { c => c.withGC(GC.boehm).withLinkingOptions(c.linkingOptions ++ bpfLinkOpts) },
+    Compile / nativeLink / nativeConfig ~= { c => c.withGC(GC.boehm).withLinkingOptions(c.linkingOptions ++ bpfLinkOpts) },
     // -Xfatal-warnings は deprecated alias なので -Werror を使う
     scalacOptions ++= Seq("-Werror", "-deprecation", "-feature", "-unchecked")
     // テストは実機devhostで仮想環境を立てて行う (test/e2e/DEVHOST.md が正本)。CIは補助。
