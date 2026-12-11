@@ -19,14 +19,18 @@ lazy val root = (project in file("."))
     name := "mikoto",
     compileBpfObj := Def.uncached { // sbt 2.x はキャッシュ付きタスクの出力に File を許さないので uncached で囲む
       val log = streams.value.log
-      val bpfSrc = (Compile / sourceDirectory).value / "main" / "resources" / "bpf" / "memleak.bpf.c"
+      val bpfSrc = (Compile / resourceDirectory).value / "bpf" / "memleak.bpf.c" // sourceDirectory は既に src/main なので resourceDirectory を使う
       val outDir = target.value / "bpf"
       outDir.mkdirs()
       val obj = outDir / "memleak.bpf.o"
       log.info(s"compiling BPF object: $bpfSrc -> $obj")
-      val rc = Process(Seq("clang", "-target", "bpf", "-O2", "-g", "-c", bpfSrc.getAbsolutePath, "-o", obj.getAbsolutePath))
-        .run(ProcessLogger(log.info(_), log.error(_))).exitValue()
-      if (rc != 0) sys.error("clang -target bpf failed for memleak.bpf.c (clang with BPF backend is required)")
+      val args = Seq("-target", "bpf", "-O2", "-g", "-c", bpfSrc.getAbsolutePath, "-o", obj.getAbsolutePath)
+      def run1(cc: String): Int =
+        try Process(Seq(cc) ++ args).run(ProcessLogger(log.info(_), log.error(_))).exitValue()
+        catch { case _: Exception => -1 }
+      // nix の wrapped clang は --target bpf を警告するので unwrapped も候補にする
+      val rc = Seq("clang", "clang-unwrapped").map(run1).find(_ == 0).getOrElse(-1)
+      if (rc != 0) sys.error("clang -target bpf failed for memleak.bpf.c (unwrapped clang with BPF backend required: e.g. nix shell nixpkgs#llvmPackages.clang-unwrapped)")
       val bytes = java.nio.file.Files.readAllBytes(obj.toPath)
       val sb = new java.lang.StringBuilder
       sb.append("package mikoto.detect\n\n/** 自動生成: memleak.bpf.c を clang -target bpf で .o 化したバイト列。 */\nobject EmbeddedBpf:\n  val memleakBpfO: Array[Byte] = Array[Byte](")
