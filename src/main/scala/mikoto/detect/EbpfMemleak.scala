@@ -256,7 +256,7 @@ object EbpfMemleak extends Detector:
         .map { case (st, _, off, path) => (path, addr - st + off) }
     }
 
-  /** 全プロセスモードのシンボル還元: callerPc を含むマッピングを /proc/*/maps から探して addr2line にかける。 */
+  /** 全プロセスモードのシンボル還元: callerPc を含むマッピングを全 pid の maps から探して addr2line にかける。 */
   private def symbolizeStackAny(callerPc: Long): Vector[String] =
     val hit = listPids().iterator
       .map(p => (p, findMapping(p, callerPc - 1L)))
