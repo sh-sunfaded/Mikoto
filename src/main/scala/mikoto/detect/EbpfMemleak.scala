@@ -79,6 +79,10 @@ object EbpfMemleak extends Detector:
       else
         try
           Thread.sleep(ScanWindowMs)
+          val dbgMap = Libbpf.bpf_object__find_map_by_name(obj, toCString("dbg"))
+          if dbgMap != null then
+            val dfd = Libbpf.bpf_map__fd(dbgMap)
+            Console.err.println("mikoto: dbg sp=0x" + readDbg(dfd, 0).toHexString + " read_rc=" + readDbg(dfd, 1).toLong)
           readAllocs(Libbpf.bpf_map__fd(allocsMap)).flatMap { case (callerPc, bytes) =>
             if bytes <= 0 then None
             else Some(Finding(name, "alloc-caller", bytes, symbolizeStack(exeInfo, callerPc), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis()))
@@ -127,6 +131,15 @@ object EbpfMemleak extends Detector:
       case None =>
         Console.err.println("mikoto: nm が PATH に無い")
         None
+
+  /** dbg ARRAY map の key の値を読む。 */
+  private def readDbg(fd: CInt, key: Int): Long = Zone.acquire { implicit z =>
+    if fd < 0 then -1L
+    else
+      val k = alloc[Int](1); k(0) = key
+      val v = alloc[Long](1)
+      if Libbpf.bpf_map_lookup_elem(fd, k.asInstanceOf[Ptr[Byte]], v.asInstanceOf[Ptr[Byte]]) == 0 then v(0) else -1L
+  }
 
   /** allocs HASH map を総なめして (callerPc -> sumBytes) の一覧を読む。 */
   private def readAllocs(fd: CInt): List[(Long, Long)] = Zone.acquire { implicit z =>
