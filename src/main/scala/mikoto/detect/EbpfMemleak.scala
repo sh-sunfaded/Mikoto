@@ -5,17 +5,19 @@ import scala.scalanative.unsigned.*
 import mikoto.posix.{Posix, Libbpf, UprobeOpts}
 import mikoto.probe.Env
 
-/** ユーザランドヒープリーク検出。
+/** ユーザランドヒープリーク検出 (未開放outstanding方式、2026-12-12改訂)。
   * 第一: libbpf 直叩き。ビルド時に単一バイナリへ埋め込んだ memleak.bpf.o を bpf_object__open_mem で開き、
-  *   uprobe を libc の malloc/calloc/realloc に attach する。BPF 側で「呼び出し元リターンアドレスごとの sum(要求バイト)」を
-  *   HASH map に集計させ、スキャン窓の最後にユーザランドから map を読み出す。対象 pid は config map 経由で渡す。
-  * フォールバック: bpftrace 子プロセス (同じ caller-PC 集計を bpftrace にやらせる)。
-  *   スタック全体 (ustack) を map キーにすると map_update_elem が E2BIG になる環境があるため不使用。
-  * uprobe 先は libc (malloc 系は libc 側) — /proc/<pid>/maps から解決する。 */
+  *   libc の malloc/calloc/realloc に entry uprobe + uretprobe、free に uprobe を attach する。
+  *   BPF 側で「返り値 ptr -> {要求サイズ, 呼び出し元リターンアドレス}」を allocs HASH に記録し、
+  *   free / realloc(旧ptr) で delete する。スキャン窓の最後に残った allocs = 未開放 = リーク候補。
+  *   (旧方式の「呼び出し元ごとの要求バイト総和」は実プロセスで誤検出したため廃止)
+  *   対象 pid は config map 経由で渡す (0 = 全プロセス)。
+  * フォールバック: bpftrace 子プロセス (同じ outstanding 集計を bpftrace にやらせる)。
+  * uprobe 先は libc — /proc/<pid>/maps からファイル名が libc で始まる行を解決する。 */
 object EbpfMemleak extends Detector:
   def name = "ebpf-memleak"
 
-  /** uprobe 対象シンボル (BPF 側プログラム名は on_<sym>)。 */
+  /** uprobe 対象シンボル (BPF 側プログラム名は entry=on_<sym>, ret=on_<sym>_ret)。 */
   private val UprobeSymbols = Vector("malloc", "calloc", "realloc")
 
   /** libbpf経由のスキャン窓 (bpftrace フォールバックの interval:s:5 と同じ長さ)。 */
@@ -30,7 +32,7 @@ object EbpfMemleak extends Detector:
       case Target.Pid(pid) =>
         val lib = runLibbpf(pid, env)
         if lib.nonEmpty then lib else runBpftrace(pid)
-      case Target.AllProcesses => Nil // TODO: 全プロセス版
+      case Target.AllProcesses => Nil // TODO: 全プロセス版 (config pid=0 でも可)
 
   // ---- libbpf 直叩き ----
 
@@ -76,43 +78,46 @@ object EbpfMemleak extends Detector:
       val cfgVal = alloc[Long](1)
       cfgVal(0) = pid.toLong
       Libbpf.bpf_map_update_elem(Libbpf.bpf_map__fd(configMap), cfgKey.asInstanceOf[Ptr[Byte]], cfgVal.asInstanceOf[Ptr[Byte]], 0.toULong)
-      // 全シンボル分の uprobe を attach (on_malloc / on_calloc / on_realloc)
-      val links = UprobeSymbols.flatMap { sym =>
-        val prog = Libbpf.bpf_object__find_program_by_name(obj, toCString("on_" + sym))
+      // 各シンボルの entry/uretprobe + free の uprobe を attach
+      val progs = UprobeSymbols.flatMap(sym => Vector(("on_" + sym, sym, false), ("on_" + sym + "_ret", sym, true))) :+ (("on_free", "free", false))
+      val links = progs.flatMap { case (progName, sym, retprobe) =>
+        val prog = Libbpf.bpf_object__find_program_by_name(obj, toCString(progName))
         if prog == null then None
         else
-          val l = attachUprobe(prog, libc, sym)
-          if l == null then None else Some((sym, l))
+          val l = attachUprobe(prog, libc, sym, retprobe)
+          if l == null then None else Some((progName, l))
       }
       if links.isEmpty then Nil
       else
         try
           Thread.sleep(ScanWindowMs)
-          readAllocs(Libbpf.bpf_map__fd(allocsMap)).flatMap { case (callerPc, bytes) =>
-            if bytes <= 0 then None
-            else Some(Finding(name, "alloc-caller", bytes, symbolizeStack(exeInfo, callerPc), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis()))
+          readAllocs(Libbpf.bpf_map__fd(allocsMap)).flatMap { case (ptr, size, callerPc) =>
+            if size <= 0 then None
+            else Some(Finding(name, "outstanding-alloc", size, symbolizeStack(exeInfo, callerPc) :+ ("ptr=0x" + ptr.toHexString), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis()))
           }.sortBy(f => -f.sizeBytes)
         finally
           links.foreach { case (_, l) => Libbpf.bpf_link__destroy(l) }
   }
 
   /** uprobe attach。まず nm -D で解いたシンボルのオフセット + attach_uprobe(pid=-1) を試す。
-    * func_name 指定の attach_uprobe_opts は nix glibc (strip 済み) で offset 解決が 0x0 になり
-    * -EINVAL になるため従来通りフォールバック扱い。pid=0 は「自プロセス」に張られるので使わない。 */
-  private def attachUprobe(prog: Ptr[Byte], libc: String, sym: String): Ptr[Byte] = Zone.acquire { implicit z =>
+    * retprobe=true なら uretprobe として張る。func_name 指定の attach_uprobe_opts は
+    * nix glibc (strip 済み) で offset 解決が 0x0 になり -EINVAL になるため従来通りフォールバック扱い。
+    * pid=0 は「自プロセス」に張られるので使わない。 */
+  private def attachUprobe(prog: Ptr[Byte], libc: String, sym: String, retprobe: Boolean): Ptr[Byte] = Zone.acquire { implicit z =>
     def ok(l: Ptr[Byte]) = l != null && Libbpf.libbpf_get_error(l) == 0
     def byFuncName: Ptr[Byte] =
       val opts = alloc[UprobeOpts](1)
       opts._1 = sizeof[UprobeOpts]
       opts._2 = toCString(sym)
-      val l = Libbpf.bpf_program__attach_uprobe_opts(prog, 0, toCString(libc), 0.toULong, opts)
+      if retprobe then opts._4 = 1.toByte else opts._4 = 0.toByte // _3 は offset、_4 が retprobe
+      val l = Libbpf.bpf_program__attach_uprobe_opts(prog, if retprobe then 1 else 0, toCString(libc), 0.toULong, opts)
       if ok(l) then l else null
     symbolOffsetOf(libc, sym) match
       case Some(off) =>
-        val l = Libbpf.bpf_program__attach_uprobe(prog, 0, -1, toCString(libc), off.toULong)
+        val l = Libbpf.bpf_program__attach_uprobe(prog, if retprobe then 1 else 0, -1, toCString(libc), off.toULong)
         if ok(l) then l
         else
-          Console.err.println(s"mikoto: attach_uprobe($sym offset=0x${off.toHexString}) failed, trying func_name")
+          Console.err.println(s"mikoto: attach_uprobe($sym ${if retprobe then "ret" else "entry"} offset=0x${off.toHexString}) failed, trying func_name")
           byFuncName
       case None => byFuncName
   }
@@ -138,45 +143,46 @@ object EbpfMemleak extends Detector:
         None
 
 
-  /** allocs HASH map を総なめして (callerPc -> sumBytes) の一覧を読む。 */
-  private def readAllocs(fd: CInt): List[(Long, Long)] = Zone.acquire { implicit z =>
+  /** allocs HASH map を総なめして (ptr -> size, callerPc) の一覧を読む。value は struct alloc_info (u64 x3) の先頭16バイト。 */
+  private def readAllocs(fd: CInt): List[(Long, Long, Long)] = Zone.acquire { implicit z =>
     if fd < 0 then Nil
     else
       val key = alloc[Long](1)
       val next = alloc[Long](1)
-      val value = alloc[Long](1)
-      var acc = List.empty[(Long, Long)]
+      val value = alloc[Long](2) // struct alloc_info { size, caller, oldptr } のうち先頭2つだけ読む
+      var acc = List.empty[(Long, Long, Long)]
       var rc = Libbpf.bpf_map_get_next_key(fd, null, next.asInstanceOf[Ptr[Byte]])
       while rc == 0 do
         key(0) = next(0)
         if Libbpf.bpf_map_lookup_elem(fd, key.asInstanceOf[Ptr[Byte]], value.asInstanceOf[Ptr[Byte]]) == 0 then
-          acc = (key(0), value(0)) :: acc
+          acc = (key(0), value(0), value(1)) :: acc // (ptr, size, caller)
         rc = Libbpf.bpf_map_get_next_key(fd, key.asInstanceOf[Ptr[Byte]], next.asInstanceOf[Ptr[Byte]])
       acc
   }
 
-  // ---- bpftrace フォールバック ----
+  // ---- bpftrace フォールバック (outstanding方式) ----
 
   private def runBpftrace(pid: Int): List[Finding] =
     (Posix.which("bpftrace"), Posix.which("timeout"), libcPathOf(pid), exeInfoOf(pid)) match
       case (Some(bp), Some(to), Some(libc), exeInfo) =>
-        // 各関数先頭では [sp] がリターンアドレス。これだけをキーに sum(要求バイト) を集計する。
-        //   malloc: arg0 / calloc: arg0*arg1 / realloc: arg1
+        // 未開放追跡: entry で @s[tid]=size, @c[tid]=caller を保存し、uretprobe で返り値 ptr が非0なら
+        // @a[ptr]=size, @ac[ptr]=caller に記録。free で delete。realloc は旧 ptr も delete。
         // pid == <pid> で対象プロセスのみに絞る。interval で5秒後に exit、暴走対策に timeout 8 でも包む
-        val sizeExpr = Map("malloc" -> "arg0", "calloc" -> "(arg0 * arg1)", "realloc" -> "arg1")
-        val probes = UprobeSymbols.map { sym =>
-          s"uprobe:$libc:$sym /pid == $pid/ { $$c = *((int64 *)reg(\"sp\")); @[$$c] = sum(${sizeExpr(sym)}); }"
-        }.mkString(" ")
-        val script = probes + " interval:s:5 { exit(); }"
+        def entry(sym: String, sizeExpr: String) =
+          s"uprobe:$libc:$sym /pid == $pid/ { @s[tid] = $sizeExpr; @c[tid] = *((int64 *)reg(\"sp\")); ${if (sym == "realloc") "@o[tid] = arg0;" else ""} }"
+        def ret(sym: String) =
+          s"uretprobe:$libc:$sym /pid == $pid/ { if (retval != 0) { @a[retval] = @s[tid]; @ac[retval] = @c[tid]; ${if (sym == "realloc") "if (@o[tid] != 0) { delete(@a[@o[tid]]); delete(@ac[@o[tid]]); }" else ""}} delete(@s[tid]); delete(@c[tid]); ${if (sym == "realloc") "delete(@o[tid]);" else ""} }"
+        val script = (UprobeSymbols.map(s => entry(s, Map("malloc" -> "arg0", "calloc" -> "(arg0 * arg1)", "realloc" -> "arg1")(s)) + " " + ret(s)) :+
+          s"uprobe:$libc:free /pid == $pid/ { delete(@a[arg0]); delete(@ac[arg0]); }").mkString(" ") + " interval:s:5 { exit(); }"
         val (rc, out) = Posix.runCaptureStdout(Vector(to, "8", bp, "-e", script))
         if rc != 0 then Nil
         else
-          parseCallerSums(out).flatMap { case (callerPc, bytes) =>
-            if bytes <= 0 then None
+          parseOutstanding(out).flatMap { case (ptr, size, callerPc) =>
+            if size <= 0 then None
             else
               Some(Finding(
-                detector = name, kind = "alloc-caller",
-                sizeBytes = bytes, stack = symbolizeStack(exeInfo, callerPc),
+                detector = name, kind = "outstanding-alloc",
+                sizeBytes = size, stack = symbolizeStack(exeInfo, callerPc) :+ ("ptr=0x" + ptr.toHexString),
                 verdict = Verdict.DefinitelySuspect,
                 confidence = 0.95,
                 sampledAtEpochMs = System.currentTimeMillis()
@@ -208,17 +214,21 @@ object EbpfMemleak extends Detector:
       }
     }
 
-  /** bpftrace テキスト出力から "@[<callerPc>]: <sum>" 行を拾う (手スキャン)。 */
-  private def parseCallerSums(out: String): List[(Long, Long)] =
-    val re = "@\\[(0x[0-9a-fA-F]+|-?[0-9]+)\\]\\s*:\\s*(-?[0-9]+)".r
-    out.linesIterator.flatMap { line =>
-      re.findFirstMatchIn(line).map { m =>
-        val pc =
-          if m.group(1).startsWith("0x") then java.lang.Long.parseUnsignedLong(m.group(1).substring(2), 16)
-          else m.group(1).toLong
-        (pc, m.group(2).toLong)
-      }
-    }.toList
+  private def parseNum(s: String): Long =
+    if s.startsWith("0x") || s.startsWith("0X") then java.lang.Long.parseUnsignedLong(s.substring(2), 16)
+    else s.toLong
+
+  /** bpftrace 出力から @a[ptr]: size と @ac[ptr]: caller を拾い、ptr で結合して (ptr, size, caller) にする。 */
+  private def parseOutstanding(out: String): List[(Long, Long, Long)] =
+    val sizeRe = "@a\\[(0x[0-9a-fA-F]+|-?[0-9]+)\\]\\s*:\\s*(-?[0-9]+)".r
+    val callerRe = "@ac\\[(0x[0-9a-fA-F]+|-?[0-9]+)\\]\\s*:\\s*(-?[0-9]+)".r
+    def parse(re: scala.util.matching.Regex): Map[Long, Long] =
+      out.linesIterator.flatMap { line =>
+        re.findFirstMatchIn(line).map(m => (parseNum(m.group(1)), m.group(2).toLong))
+      }.toMap
+    val sizes = parse(sizeRe)
+    val callers = parse(callerRe)
+    sizes.flatMap { case (ptr, size) => callers.get(ptr).map(c => (ptr, size, c)) }.toList
 
   /** リターンアドレスを exe ベースで引いて addr2line にかけ、stack 文字列に還元する。 */
   private def symbolizeStack(exeInfo: Option[(String, Long)], callerPc: Long): Vector[String] =
