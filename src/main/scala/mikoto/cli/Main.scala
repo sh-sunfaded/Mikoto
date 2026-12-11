@@ -18,14 +18,13 @@ object Main:
         println(Report.toJson(env, Nil, Verdict.Clean))
         0
       case "scan" :: rest =>
-        parsePid(rest) match
-          case Some(pid) =>
-            val fs = Chain.run(env, Target.Pid(pid), detectors)
-            val v = Judge.aggregate(fs)
-            println(Report.toMarkdown(env, fs, v))
-            println(Report.toJson(env, fs, v))
-            Judge.exitCode(v)
-          case None => usage(); 2
+        // --pid があればそのプロセス、無ければ全プロセス一括 (Target.AllProcesses)
+        val target = parsePid(rest).map(Target.Pid(_)).getOrElse(Target.AllProcesses)
+        val fs = Chain.run(env, target, detectors)
+        val v = Judge.aggregate(fs)
+        println(Report.toMarkdown(env, fs, v))
+        println(Report.toJson(env, fs, v))
+        Judge.exitCode(v)
       case "trend" :: rest =>
         (parsePid(rest), parseDuration(rest)) match
           case (Some(pid), Some(durSec)) =>
@@ -58,7 +57,7 @@ object Main:
   private def usage(): Unit =
     println("""usage:
   mikoto probe
-  mikoto scan --pid N
+  mikoto scan [--pid N]              # --pid 無しで全プロセス一括スキャン
   mikoto trend --pid N --duration SECONDS
   mikoto report
   mikoto version""")
