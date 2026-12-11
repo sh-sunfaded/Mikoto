@@ -263,11 +263,14 @@ object EbpfMemleak extends Detector:
       .collectFirst { case (p, Some(m)) => (p, m) }
     hit match
       case Some((pid, (path, vaddr))) =>
-        symbolize(path, vaddr) match
+        // exe が削除/上書きされていると maps の "(deleted)" パスでは addr2line が読めないため
+        // /proc/<pid>/exe を優先して使う (dangling symlink だがカーネルが開いてくれる)
+        val symPath = if Posix.fileExists("/proc/" + pid + "/exe") then "/proc/" + pid + "/exe" else path
+        symbolize(symPath, vaddr) match
           case Some((func, fileLine)) =>
-            Vector(fileLine + " (" + func + ")", s"pid=$pid at $path+0x${vaddr.toHexString} caller=0x${callerPc.toHexString}")
+            Vector(fileLine + " (" + func + ")", s"pid=$pid at $symPath+0x${vaddr.toHexString} caller=0x${callerPc.toHexString}")
           case None =>
-            Vector(s"$path+0x${vaddr.toHexString} (unsymbolized, pid=$pid)", "caller=0x" + callerPc.toHexString)
+            Vector(s"$symPath+0x${vaddr.toHexString} (unsymbolized, pid=$pid)", "caller=0x" + callerPc.toHexString)
       case None =>
         Vector("caller=0x" + callerPc.toHexString + " (no mapping found)")
 
