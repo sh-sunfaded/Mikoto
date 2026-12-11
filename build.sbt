@@ -2,7 +2,7 @@
 // Scala 3.9 LTS + Scala Native 0.5.13 / sbt 2.1.2
 // 注意: 初回コンパイル検証は devhost (NixOS) 側で実施する (このサンドボックスにはJVM/clangが無い)
 
-import scala.sys.process.Process
+import scala.sys.process.{Process, ProcessLogger}
 import scala.scalanative.build.GC
 
 ThisBuild / version      := "0.1.0-SNAPSHOT"
