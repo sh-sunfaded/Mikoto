@@ -5,7 +5,8 @@ import scala.scalanative.unsigned.*
 
 /** OSへの唯一の入口。posixlib優先、不足分のみ自前@extern。
   * /proc・/sysは必ず readAllLoop で読む (Files.readAllBytes は信用できない。
-  * scala-native #5238: /procで空、/sysで例外のことあり)。 */
+  * scala-native #5238: /procで空、/sysで例外のことあり)。
+  * alloc/toCString は implicit Zone が必要なので全メソッドを zone で囲む (dealloc不要)。 */
 object Posix:
   @extern private object C:
     def open(path: CString, flags: CInt, mode: CInt): CInt = extern
@@ -27,9 +28,8 @@ object Posix:
   private val F_OK = 0
 
   /** /proc・/sysなど「readがEOFで0を返す」系をreadループで読む。 */
-  def readAllLoop(path: String): Option[String] =
-    val cpath = toCString(path)
-    val fd = C.open(cpath, O_RDONLY, 0.toUInt)
+  def readAllLoop(path: String): Option[String] = zone { implicit z =>
+    val fd = C.open(toCString(path), O_RDONLY, 0)
     if fd < 0 then None
     else
       val sb = new java.lang.StringBuilder
@@ -47,16 +47,18 @@ object Posix:
         if n < 0 then None else Some(sb.toString)
       finally
         C.close(fd)
-        dealloc(buf)
+  }
 
-  def fileExists(path: String): Boolean =
+  def fileExists(path: String): Boolean = zone { implicit z =>
     C.access(toCString(path), F_OK) == 0
+  }
 
-  def openForWrite(path: String): Option[Int] =
-    val fd = C.open(toCString(path), O_WRONLY, 0.toUInt)
+  def openForWrite(path: String): Option[Int] = zone { implicit z =>
+    val fd = C.open(toCString(path), O_WRONLY, 0)
     if fd < 0 then None else Some(fd)
+  }
 
-  def writeAll(fd: Int, s: String): Unit =
+  def writeAll(fd: Int, s: String): Unit = zone { implicit z =>
     val bytes = s.getBytes("UTF-8")
     val buf = alloc[Byte](bytes.length)
     var i = 0
@@ -64,7 +66,7 @@ object Posix:
       !(buf + i) = bytes(i)
       i += 1
     C.write(fd, buf, bytes.length.toUSize)
-    dealloc(buf)
+  }
 
   def closeFd(fd: Int): Unit = C.close(fd)
 
@@ -79,14 +81,14 @@ object Posix:
       case None => Vector.empty
 
   /** 子プロセスをposix_spawnで起動し stdout を全部取って返す。stderrは捨てる。 */
-  def runCaptureStdout(argv: Vector[String], envExtra: Map[String, String] = Map.empty): (Int, String) =
+  def runCaptureStdout(argv: Vector[String], envExtra: Map[String, String] = Map.empty): (Int, String) = zone { implicit z =>
     require(argv.nonEmpty)
     val argvArr = alloc[CString](argv.size + 1)
     var i = 0
     while i < argv.size do
-      set(argvArr + i, toCString(argv(i)))
+      argvArr(i) = toCString(argv(i))
       i += 1
-    set(argvArr + argv.size, null)
+    argvArr(argv.size) = null
     val envPairs = (environPairs().map { e =>
       val idx = e.indexOf('=')
       if idx > 0 then (e.substring(0, idx), e.substring(idx + 1)) else (e, "")
@@ -94,19 +96,18 @@ object Posix:
     val envArr = alloc[CString](envPairs.size + 1)
     i = 0
     while i < envPairs.size do
-      set(envArr + i, toCString(envPairs(i)._1 + "=" + envPairs(i)._2))
+      envArr(i) = toCString(envPairs(i)._1 + "=" + envPairs(i)._2)
       i += 1
-    set(envArr + envPairs.size, null)
+    envArr(envPairs.size) = null
     val fds = alloc[CInt](2)
     if C.pipe(fds) != 0 then return (-1, "")
-    val readFd = !(fds + 0)
-    val writeFd = !(fds + 1)
+    val readFd = fds(0)
+    val writeFd = fds(1)
     val pid = alloc[CInt](1)
     val rc = C.posix_spawn(pid, toCString(argv.head), null, null, argvArr, envArr)
     C.close(writeFd)
     if rc != 0 then
       C.close(readFd)
-      dealloc(fds); dealloc(pid); dealloc(argvArr); dealloc(envArr)
       return (-1, "")
     val sb = new java.lang.StringBuilder
     val buf = alloc[Byte](8192)
@@ -120,9 +121,7 @@ object Posix:
       sb.append(new String(arr, "UTF-8"))
       n = C.read(readFd, buf, 8192.toUSize)
     C.close(readFd)
-    dealloc(buf)
     val status = alloc[CInt](1)
-    C.waitpid(!pid, status, 0)
-    val code = waitStatusDecode(!status)
-    dealloc(fds); dealloc(pid); dealloc(argvArr); dealloc(envArr); dealloc(status)
-    (code, sb.toString)
+    C.waitpid(pid(0), status, 0)
+    (waitStatusDecode(status(0)), sb.toString)
+  }

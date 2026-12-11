@@ -17,6 +17,7 @@ lazy val root = (project in file("."))
       c.withGC(GC.boehm)
        .withLinkingOptions(Seq("-lbpf", "-lelf", "-lz", "-lzstd"))
     },
-    scalacOptions ++= Seq("-Xfatal-warnings", "-deprecation", "-feature", "-unchecked")
+    // -Xfatal-warnings は deprecated alias なので -Werror を使う
+    scalacOptions ++= Seq("-Werror", "-deprecation", "-feature", "-unchecked")
     // テストは実機devhostで仮想環境を立てて行う (test/e2e/DEVHOST.md が正本)。CIは補助。
   )

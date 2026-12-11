@@ -24,7 +24,7 @@ object Probe:
       38 -> "CAP_PERFMON", 8 -> "CAP_SETPCAP", 1 -> "CAP_DAC_OVERRIDE"
     )
     val v = BigInt(hexLine.trim.stripPrefix("0x"), 16)
-    known.collect { case (bit, name) if (v >> bit & 1) == 1 => name }
+    known.collect { case (bit, name) if (v >> bit & 1) == 1 => name }.toSet
 
   def run(): Env =
     val kernel = readFirstLine("/proc/sys/kernel/osrelease").getOrElse("unknown")
@@ -32,7 +32,7 @@ object Probe:
     val capsLine = Posix.readAllLoop("/proc/self/status")
       .toVector.flatMap(_.linesIterator.filter(_.startsWith("CapEff")).toVector)
     val capsEff = capsLine.headOption.map(_.split("\\s+").last).map(parseCaps).getOrElse(Set.empty)
-    val kmemak = Posix.fileExists("/sys/kernel/debug/kmemleak")
+    val kmemleak = Posix.fileExists("/sys/kernel/debug/kmemleak")
     val ubd = readFirstLine("/proc/sys/kernel/unprivileged_bpf_disabled")
       .map(_.trim.toInt).getOrElse(-1)
     val candidates = Vector("bpftrace", "bcc", "memleak.py", "kmemleak", "valgrind", "heaptrack")

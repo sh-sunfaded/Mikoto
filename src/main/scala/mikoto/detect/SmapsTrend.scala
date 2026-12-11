@@ -19,16 +19,16 @@ object SmapsTrend extends Detector:
       val ys = samples.map(_._2.toDouble)
       val slope = mikoto.judge.Judge.theilSenSlope(xs, ys)
       val total = ys.last - ys.head
-      val churn = (0 until ys.size - 1).map(i => math.max(0L, ys(i + 1) - ys(i))).sum
+      val churn = (0 until ys.size - 1).map(i => math.max(0.0, ys(i + 1) - ys(i))).sum
       val residual = total - churn
       val verdict =
-        if slope > 1024.0 && residual > 1024 * 1024 then Verdict.DefinitelySuspect
-        else if slope > 256.0 && residual > 256 * 1024 then Verdict.IndirectlySuspect
-        else if slope > 0 then Verdict.PossiblySuspect
+        if slope > 1024.0 && residual > 1024.0 * 1024.0 then Verdict.DefinitelySuspect
+        else if slope > 256.0 && residual > 256.0 * 1024.0 then Verdict.IndirectlySuspect
+        else if slope > 0.0 then Verdict.PossiblySuspect
         else Verdict.Clean
       Some(Finding(
         detector = name, kind = "trend",
-        sizeBytes = residual,
+        sizeBytes = residual.toLong,
         stack = Vector("RssAnon slope=" + slope + " B/ms"),
         verdict = verdict, confidence = math.min(1.0, slope / 4096.0),
         sampledAtEpochMs = t0
