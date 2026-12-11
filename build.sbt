@@ -12,10 +12,13 @@ lazy val root = (project in file("."))
   .settings(
     name := "mikoto",
     // GC は boehm 固定 (Immix/Commix のマルチスレッド heap corruption 回避、ai-terminal-mcp と統一)
-    // linking は libbpf 直叩き用: -lbpf -lelf -lz -lzstd
+    // boehm はシステムの libgc (bdwgc) が必要: ヘッダ gc/gc.h と -lgc
+    // (nix shell の unwrapped clang は NIX_CFLAGS_COMPILE/NIX_LDFLAGS を読まないので
+    //  DEVHOST.md の手順で CPATH/LIBRARY_PATH に変換してからビルドすること)
+    // libbpf 直叩き用: -lbpf -lelf -lz -lzstd
     nativeConfig ~= { c =>
       c.withGC(GC.boehm)
-       .withLinkingOptions(Seq("-lbpf", "-lelf", "-lz", "-lzstd"))
+       .withLinkingOptions(Seq("-lgc", "-lbpf", "-lelf", "-lz", "-lzstd"))
     },
     // -Xfatal-warnings は deprecated alias なので -Werror を使う
     scalacOptions ++= Seq("-Werror", "-deprecation", "-feature", "-unchecked")

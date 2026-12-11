@@ -6,7 +6,16 @@
 
 ## 0. 前提ツール (nix shell で一時導入)
 
-    nix shell nixpkgs#jdk17 nixpkgs#sbt nixpkgs#clang nixpkgs#libbpf nixpkgs#bpftrace nixpkgs#elfutils nixpkgs#zlib nixpkgs#zstd
+    nix shell nixpkgs#jdk17 nixpkgs#sbt nixpkgs#clang nixpkgs#libbpf nixpkgs#bpftrace nixpkgs#elfutils nixpkgs#zlib nixpkgs#zstd nixpkgs#libgc
+
+boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
+さらに `nix shell` が設定する NIX_CFLAGS_COMPILE / NIX_LDFLAGS は unwrapped clang が読まないため、
+CPATH / LIBRARY_PATH に変換しておく (これを忘れると 'gc/gc.h' not found や -lbpf not found になる):
+
+    # NIX_CFLAGS_COMPILE の -isystem <path> 群を CPATH に変換
+    export CPATH="$(printf '%s\n' $NIX_CFLAGS_COMPILE | awk '$1=="-isystem"{getline; printf "%s:", $1}')${CPATH:-}"
+    # NIX_LDFLAGS の -L <path> 群を LIBRARY_PATH に変換
+    export LIBRARY_PATH="$(printf '%s\n' $NIX_LDFLAGS | awk '$1=="-L"{getline; printf "%s:", $1}')${LIBRARY_PATH:-}"
 
 ## 1. mikoto のビルド
 
@@ -22,7 +31,7 @@
 unshare 方式 (手軽):
 
     unshare --fork --pid --mount-proc /tmp/leaky &
-    LEAKY_PID=$!   # ※PID名前空間内のPIDではなくホスト側PIDを取るなら pgrep leaky
+    # ※PID名前空間内のPIDではなくホスト側PIDを取るなら pgrep leaky
 
 または systemd-nspawn 方式 (本格): ブート可能な最小ツリーを用意して nspawn で起動。
 
