@@ -119,7 +119,8 @@ object EbpfMemleak extends Detector:
         else
           val names = Set("malloc", "__libc_malloc")
           val r = out.linesIterator.map(_.trim.split("\\s+")).collectFirst {
-            case f if f.length >= 3 && names(f(2)) => java.lang.Long.parseUnsignedLong(f(0), 16)
+            // nm -D は "malloc@@GLIBC_2.2.5" のように version suffix 付きで出るので @ 以降を落とす
+            case f if f.length >= 3 && names(f(2).takeWhile(_ != '@')) => java.lang.Long.parseUnsignedLong(f(0), 16)
           }
           if r.isEmpty then Console.err.println("mikoto: nm -D に malloc 無し。先頭5行: " + out.linesIterator.take(5).mkString(" | "))
           r
