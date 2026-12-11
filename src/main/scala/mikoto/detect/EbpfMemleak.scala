@@ -90,8 +90,8 @@ object EbpfMemleak extends Detector:
   /** uprobe attach。まず func_name 指定 (libbpf 1.x) を試し、ダメなら nm で解した malloc オフセット版を使う。 */
   private def attachUprobe(prog: Ptr[Byte], libc: String): Ptr[Byte] = Zone.acquire { implicit z =>
     val opts = alloc[UprobeOpts](1)
-    opts.sz = sizeof[UprobeOpts]
-    opts.funcName = toCString("malloc")
+    opts._1 = sizeof[UprobeOpts] // sz
+    opts._2 = toCString("malloc") // func_name
     val link = Libbpf.bpf_program__attach_uprobe_opts(prog, 0, toCString(libc), 0.toULong, opts)
     if link != null && Libbpf.libbpf_get_error(link) == 0 then link
     else
