@@ -133,6 +133,18 @@ printf '%s\n' "$OUTF" | head -3
 [ "$RCF" -eq 0 ] && ok "F1 probe exit=0" || ng "F1 probe exit=$RCF (期待 0)"
 printf '%s' "$OUTF" | grep -q '"capsEff": *\[\]' && ok "F2 capsEff 空 (非特権)" || ng "F2 capsEff が空でない"
 
+echo "== case G: scan all processes (--pid 無し、leaky 実行中) =="
+PG=$(start_bg "$WORK/leaky")
+if [ -z "$PG" ]; then
+    ng "G0 leaky の pid を取得できず"
+else
+    OUTG=$(sudo env PATH="$PATH" "$MIKOTO" scan 2>&1); RCG=$?
+    printf '%s\n' "$OUTG" | grep -E '総合判定|"verdict"' | head -2
+    [ "$RCG" -eq 1 ] && ok "G1 scan-all exit=1" || ng "G1 scan-all exit=$RCG (期待 1)"
+    printf '%s' "$OUTG" | grep -q 'leaky\.c:' && ok "G2 全プロセススキャンで leaky.c を検出" || ng "G2 leaky.c が出ない"
+fi
+stop_all
+
 echo
 echo "================ 結果: PASS=$PASS FAIL=$FAIL ================"
 [ "$FAIL" -eq 0 ]
