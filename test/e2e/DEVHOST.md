@@ -52,6 +52,7 @@ unshare 方式 (手軽。NixOS は非特権ユーザ名前空間がデフォル�
     sudo "$BIN" scan  --pid $(pgrep -n leaky)
 
 (sudo または AmbientCapability=CAP_BPF CAP_PERFMON 付きで実行)
+# ※bpftrace を検出させたい場合はこの nix shell 内で e2e を実行する (probe の externalTools に載る)
 
 ## 5. 検収基準 (SPEC.md §9 と同じ)
 
