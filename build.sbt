@@ -2,6 +2,8 @@
 // Scala 3.9 LTS + Scala Native 0.5.13 / sbt 2.1.2
 // 注意: 初回コンパイル検証は devhost (NixOS) 側で実施する (このサンドボックスにはJVM/clangが無い)
 
+import scala.scalanative.build.GC
+
 ThisBuild / version      := "0.1.0-SNAPSHOT"
 ThisBuild / scalaVersion := "3.9.0"
 
@@ -10,12 +12,11 @@ lazy val root = (project in file("."))
   .settings(
     name := "mikoto",
     // GC は boehm 固定 (Immix/Commix のマルチスレッド heap corruption 回避、ai-terminal-mcp と統一)
-    // linking は libbpf 直叩き用: -lbpf -lelf -lz -lzstd (追記3の方針)
+    // linking は libbpf 直叩き用: -lbpf -lelf -lz -lzstd
     nativeConfig ~= { c =>
-      c.withGC("boehm")
+      c.withGC(GC.boehm)
        .withLinkingOptions(Seq("-lbpf", "-lelf", "-lz", "-lzstd"))
     },
-    scalacOptions ++= Seq("-Xfatal-warnings", "-deprecation", "-feature", "-unchecked"),
+    scalacOptions ++= Seq("-Xfatal-warnings", "-deprecation", "-feature", "-unchecked")
     // テストは実機devhostで仮想環境を立てて行う (test/e2e/DEVHOST.md が正本)。CIは補助。
-    Test / test := (Test / test).dependsOn(Compile / compile).value
   )
