@@ -1,5 +1,5 @@
 /* leaky_calloc.c — calloc で 1秒ごとに 1MiB リークする (拡張e2e case C 用)。
- * リーク行は 19行目 (検収で leaky_calloc.c:19 と出ること)。 */
+ * リーク行は 11行目 (検収では leaky_calloc.c:10〜11 と出る)。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
