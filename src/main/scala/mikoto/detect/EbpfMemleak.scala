@@ -7,13 +7,16 @@ import mikoto.probe.Env
 
 /** ユーザランドヒープリーク検出。
   * 第一: libbpf 直叩き。ビルド時に単一バイナリへ埋め込んだ memleak.bpf.o を bpf_object__open_mem で開き、
-  *   uprobe を libc の malloc に attach する。BPF 側で「呼び出し元リターンアドレスごとの sum(arg0)」を
+  *   uprobe を libc の malloc/calloc/realloc に attach する。BPF 側で「呼び出し元リターンアドレスごとの sum(要求バイト)」を
   *   HASH map に集計させ、スキャン窓の最後にユーザランドから map を読み出す。対象 pid は config map 経由で渡す。
   * フォールバック: bpftrace 子プロセス (同じ caller-PC 集計を bpftrace にやらせる)。
   *   スタック全体 (ustack) を map キーにすると map_update_elem が E2BIG になる環境があるため不使用。
-  * uprobe 先は libc (malloc は libc 側) — /proc/<pid>/maps から解決する。 */
+  * uprobe 先は libc (malloc 系は libc 側) — /proc/<pid>/maps から解決する。 */
 object EbpfMemleak extends Detector:
   def name = "ebpf-memleak"
+
+  /** uprobe 対象シンボル (BPF 側プログラム名は on_<sym>)。 */
+  private val UprobeSymbols = Vector("malloc", "calloc", "realloc")
 
   /** libbpf経由のスキャン窓 (bpftrace フォールバックの interval:s:5 と同じ長さ)。 */
   private val ScanWindowMs = 5000L
@@ -65,8 +68,7 @@ object EbpfMemleak extends Detector:
   private def attachAndCollect(pid: Int, libc: String, exeInfo: Option[(String, Long)], obj: Ptr[Byte]): List[Finding] = Zone.acquire { implicit z =>
     val configMap = Libbpf.bpf_object__find_map_by_name(obj, toCString("config"))
     val allocsMap = Libbpf.bpf_object__find_map_by_name(obj, toCString("allocs"))
-    val prog = Libbpf.bpf_object__find_program_by_name(obj, toCString("on_malloc"))
-    if configMap == null || allocsMap == null || prog == null then Nil
+    if configMap == null || allocsMap == null then Nil
     else
       // config[0] = 対象 pid (BPF 側の pid フィルタで使う)
       val cfgKey = alloc[Int](1)
@@ -74,8 +76,13 @@ object EbpfMemleak extends Detector:
       val cfgVal = alloc[Long](1)
       cfgVal(0) = pid.toLong
       Libbpf.bpf_map_update_elem(Libbpf.bpf_map__fd(configMap), cfgKey.asInstanceOf[Ptr[Byte]], cfgVal.asInstanceOf[Ptr[Byte]], 0.toULong)
-      val link = attachUprobe(prog, libc)
-      if link == null then Nil
+      // 全シンボル分の uprobe を attach (on_malloc / on_calloc / on_realloc)
+      val links = UprobeSymbols.flatMap { sym =>
+        val prog = Libbpf.bpf_object__find_program_by_name(obj, toCString("on_" + sym))
+        if prog == null then None
+        else attachUprobe(prog, libc, sym).map(l => (sym, l))
+      }
+      if links.isEmpty then Nil
       else
         try
           Thread.sleep(ScanWindowMs)
@@ -84,32 +91,32 @@ object EbpfMemleak extends Detector:
             else Some(Finding(name, "alloc-caller", bytes, symbolizeStack(exeInfo, callerPc), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis()))
           }.sortBy(f => -f.sizeBytes)
         finally
-          Libbpf.bpf_link__destroy(link)
+          links.foreach { case (_, l) => Libbpf.bpf_link__destroy(l) }
   }
 
-  /** uprobe attach。まず nm -D で解いた malloc オフセット + attach_uprobe(pid=-1) を試す。
+  /** uprobe attach。まず nm -D で解いたシンボルのオフセット + attach_uprobe(pid=-1) を試す。
     * func_name 指定の attach_uprobe_opts は nix glibc (strip 済み) で offset 解決が 0x0 になり
     * -EINVAL になるため従来通りフォールバック扱い。pid=0 は「自プロセス」に張られるので使わない。 */
-  private def attachUprobe(prog: Ptr[Byte], libc: String): Ptr[Byte] = Zone.acquire { implicit z =>
+  private def attachUprobe(prog: Ptr[Byte], libc: String, sym: String): Ptr[Byte] = Zone.acquire { implicit z =>
     def ok(l: Ptr[Byte]) = l != null && Libbpf.libbpf_get_error(l) == 0
     def byFuncName: Ptr[Byte] =
       val opts = alloc[UprobeOpts](1)
       opts._1 = sizeof[UprobeOpts]
-      opts._2 = toCString("malloc")
+      opts._2 = toCString(sym)
       val l = Libbpf.bpf_program__attach_uprobe_opts(prog, 0, toCString(libc), 0.toULong, opts)
       if ok(l) then l else null
-    mallocOffsetOf(libc) match
+    symbolOffsetOf(libc, sym) match
       case Some(off) =>
         val l = Libbpf.bpf_program__attach_uprobe(prog, 0, -1, toCString(libc), off.toULong)
         if ok(l) then l
         else
-          Console.err.println(s"mikoto: attach_uprobe(offset=0x${off.toHexString}) failed, trying func_name")
+          Console.err.println(s"mikoto: attach_uprobe($sym offset=0x${off.toHexString}) failed, trying func_name")
           byFuncName
       case None => byFuncName
   }
 
-  /** nm -D で libc 内の malloc シンボルのオフセットを解決する。 */
-  private def mallocOffsetOf(libc: String): Option[Long] =
+  /** nm -D で libc 内のシンボルのオフセットを解決する (__libc_ 接頭辞の別名も拾う)。 */
+  private def symbolOffsetOf(libc: String, sym: String): Option[Long] =
     Posix.which("nm") match
       case Some(nm) =>
         val (rc, out) = Posix.runCaptureStdout(Vector(nm, "-D", "--defined-only", libc))
@@ -117,12 +124,12 @@ object EbpfMemleak extends Detector:
           Console.err.println(s"mikoto: nm rc=$rc out=${out.take(200)}")
           None
         else
-          val names = Set("malloc", "__libc_malloc")
+          val names = Set(sym, "__libc_" + sym)
           val r = out.linesIterator.map(_.trim.split("\\s+")).collectFirst {
             // nm -D は "malloc@@GLIBC_2.2.5" のように version suffix 付きで出るので @ 以降を落とす
             case f if f.length >= 3 && names(f(2).takeWhile(_ != '@')) => java.lang.Long.parseUnsignedLong(f(0), 16)
           }
-          if r.isEmpty then Console.err.println("mikoto: nm -D に malloc 無し。先頭5行: " + out.linesIterator.take(5).mkString(" | "))
+          if r.isEmpty then Console.err.println(s"mikoto: nm -D に $sym 無し。先頭5行: " + out.linesIterator.take(5).mkString(" | "))
           r
       case None =>
         Console.err.println("mikoto: nm が PATH に無い")
@@ -151,11 +158,14 @@ object EbpfMemleak extends Detector:
   private def runBpftrace(pid: Int): List[Finding] =
     (Posix.which("bpftrace"), Posix.which("timeout"), libcPathOf(pid), exeInfoOf(pid)) match
       case (Some(bp), Some(to), Some(libc), exeInfo) =>
-        // malloc 先頭では [sp] がリターンアドレス。これだけをキーに sum(arg0) を集計する。
+        // 各関数先頭では [sp] がリターンアドレス。これだけをキーに sum(要求バイト) を集計する。
+        //   malloc: arg0 / calloc: arg0*arg1 / realloc: arg1
         // pid == <pid> で対象プロセスのみに絞る。interval で5秒後に exit、暴走対策に timeout 8 でも包む
-        val script =
-          "uprobe:" + libc + ":malloc /pid == " + pid + "/ { $c = *((int64 *)reg(\"sp\")); @[$c] = sum(arg0); } " +
-          "interval:s:5 { exit(); }"
+        val sizeExpr = Map("malloc" -> "arg0", "calloc" -> "(arg0 * arg1)", "realloc" -> "arg1")
+        val probes = UprobeSymbols.map { sym =>
+          s"uprobe:$libc:$sym /pid == $pid/ { $$c = *((int64 *)reg(\"sp\")); @[$$c] = sum(${sizeExpr(sym)}); }"
+        }.mkString(" ")
+        val script = probes + " interval:s:5 { exit(); }"
         val (rc, out) = Posix.runCaptureStdout(Vector(to, "8", bp, "-e", script))
         if rc != 0 then Nil
         else
