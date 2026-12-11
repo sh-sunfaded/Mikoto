@@ -88,3 +88,23 @@ unshare 方式 (手軽。NixOS は非特権ユーザ名前空間がデフォル�
 ## 6.片付け
 
     sudo pkill -x leaky; unshare の残プロセスがいれば sudo kill   # leaky は sudo unshare 配下で root 起動のため sudo 必須
+
+## 7. 拡張 e2e テストスイート (2026-12-12 追加)
+
+`test/e2e/run-e2e-extended.sh` は 6ケースを自動判定する (PASS/FAIL 集計つき、FAIL>0 なら exit 1):
+
+- A) malloc リーカー: scan exit=1、stack に leaky.c、libbpf 直叩き確認 (bpftrace の "Attached 2 probes" が出ない)
+- B) クリーンプロセス (clean.c): scan exit=0、verdict Clean
+- C) calloc リーカー (leaky_calloc.c): scan exit=1、stack に leaky_calloc.c
+- D) pid フィルタ検証: leaky (1MiB/s) と leaky_fast (2MiB/s) を同時起動し slow 側だけ scan。
+     sizeBytes が 3MiB〜8MiB なら pid フィルタ OK (フィルタ漏れなら約15MiB になる)
+- E) 存在しない pid 99999999: クラッシュせず exit 0
+- F) sudo 無し probe: capsEff [] で exit 0
+
+BPF は malloc/calloc/realloc の 3uprobe 対応に拡張済み (on_malloc/on_calloc/on_realloc、
+要求バイトはそれぞれ arg0 / arg0*arg1 / arg1)。実行:
+
+    BIN=$(find target -type f -perm -u+x -not -path '*classes*' -not -name '*.o' | head -1)
+    bash test/e2e/run-e2e-extended.sh "$BIN"
+
+期待: `結果: PASS=13 FAIL=0` (A:3, B:2, C:2, D:2, E:2, F:2)
