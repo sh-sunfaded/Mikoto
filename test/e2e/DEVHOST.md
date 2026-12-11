@@ -25,6 +25,9 @@ boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
 ## 1. mikoto のビルド
 
     cd /path/to/Mikoto
+    sbt shutdown || true    # 【重要】sbt 2.x はバックグラウンドサーバを使い回す。
+                            # 古いサーバは起動時の環境変数 (CPATH/LIBRARY_PATH) を引きずるので
+                            # 必ず shutdown してから起動し直す (でないと gc/gc.h not found が消えない)
     sbt nativeLink          # -> target/scala-3.9.x/mikoto-out (単一ネイティブバイナリ)
 
 ## 2. 故意リークプロセスの準備
