@@ -10,6 +10,7 @@ Linux のメモリリークを、環境に合わせて自動でフォールバ�
 ```sh
 mikoto probe                          # この環境で何が使えるか (capability receipt)
 mikoto scan --pid 1234                # 指定PIDの未開放アロケーション (リーク候補) をスキャン
+mikoto scan                          # --pid 無しで全プロセス一括スキャン
 mikoto trend --pid 1234 --duration 60 # 60秒間サンプリングして RssAnon 傾き判定
 mikoto report                         # 直近の統合レポートを出力
 mikoto version
@@ -55,12 +56,14 @@ CI ではなく **実機 (devhost, NixOS) で仮想環境を立てて、わざ�
 手順は [test/e2e/DEVHOST.md](test/e2e/DEVHOST.md) を参照。
 
 - `test/e2e/run-e2e.sh` — 正本ランナー (probe/trend/scan の一括検収)
-- `test/e2e/run-e2e-extended.sh` — 拡張スイート 6ケース13チェック (malloc/calloc リーク検出、clean、pid フィルタ、存在しない pid、非特権 probe)。2026-12-12 時点 **PASS=13 FAIL=0** で検収済み
+- `test/e2e/run-e2e-extended.sh` — 拡張スイート 7ケース15チェック (malloc/calloc リーク検出、clean、pid フィルタ、存在しない pid、非特権 probe、全プロセス一括 scan)。2026-12-12 時点 **PASS=13 FAIL=0** で検収済み (case G 追加後は 15 チェック)
 - 実機 (名前空間なし) でも検証済み: 非リークの niri は Clean exit=0、リークするプロセスは `leaky.c:18` を指して DefinitelySuspect exit=1
 
-## 既知の未対応
+## 全プロセス一括スキャン
 
-- 全プロセス一括スキャン (`Target.AllProcesses`) は未実装 (現在は `--pid` 指定のみ。config の pid を 0 にすれば全プロセス対象になる見込み)
+`scan` に `--pid` を付けないと全プロセスを対象にする。内部では config の pid を 0 (フィルタ無効) にし、
+uprobe は libc ファイルに張るだけなので全プロセスに効く。スタック還元は caller アドレスを含むマッピングを
+`/proc/*/maps` から探して `addr2line` にかける (pid 付きで出力される)。
 
 ## ライセンス
 
