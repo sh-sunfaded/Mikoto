@@ -13,6 +13,11 @@ ThisBuild / scalaVersion := "3.9.0"
 // 実行には BPF バックエンド付き clang が必要 (nix shell の clang でよい)
 val compileBpfObj = taskKey[Seq[File]]("Compile memleak.bpf.c to a BPF object and embed it as a Scala source")
 
+// link 時に追加するオプション: LIBRARY_PATH を -L に翻訳し、libbpf 直叩きに必要な -l を足す
+val bpfLinkOpts: Seq[String] = {
+  val libDirs = sys.env.get("LIBRARY_PATH").toSeq.flatMap(_.split(":").toSeq).filter(_.nonEmpty).distinct
+  libDirs.map(d => s"-L$d") ++ Seq("-lgc", "-lbpf", "-lelf", "-lz", "-lzstd")
+}
 lazy val root = (project in file("."))
   .enablePlugins(ScalaNativePlugin)
   .settings(
@@ -60,10 +65,6 @@ lazy val root = (project in file("."))
     // 解釈するので DEVHOST.md 側でも NIX_LDFLAGS に -L を入れてある)
     // linkingOptions を確実に link へ届けるため、委譲経路に乗るスコープすべてに設定する
     // (project → Compile → Compile/nativeLink)。LIBRARY_PATH は -L に翻訳して渡す
-    val bpfLinkOpts = {
-      val libDirs = sys.env.get("LIBRARY_PATH").toSeq.flatMap(_.split(":").toSeq).filter(_.nonEmpty).distinct
-      libDirs.map(d => s"-L$d") ++ Seq("-lgc", "-lbpf", "-lelf", "-lz", "-lzstd")
-    }
     nativeConfig ~= { c => c.withGC(GC.boehm).withLinkingOptions(c.linkingOptions ++ bpfLinkOpts) },
     Compile / nativeConfig ~= { c => c.withGC(GC.boehm).withLinkingOptions(c.linkingOptions ++ bpfLinkOpts) },
     Compile / nativeLink / nativeConfig ~= { c => c.withGC(GC.boehm).withLinkingOptions(c.linkingOptions ++ bpfLinkOpts) },
