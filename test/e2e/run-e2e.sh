@@ -7,13 +7,13 @@ MIKOTO="${1:?mikoto バイナリのパス}"
 LEAKY="${2:?leaky バイナリのパス}"
 DUR="${DURATION:-10}"
 
-cleanup() { sudo pkill -f "$(basename "$LEAKY")" 2>/dev/null || true; }
+cleanup() { sudo pkill -x "$(basename "$LEAKY")" 2>/dev/null || true; }
 trap cleanup EXIT
 
 # 仮想環境 (PID名前空間) で故意リークプロセスを起動
 sudo unshare --fork --pid --mount-proc "$LEAKY" &
 sleep 2
-LPID=$(pgrep -n -f "$(basename "$LEAKY")")
+LPID=$(pgrep -n -x "$(basename "$LEAKY")")
 echo "leaky pid=$LPID"
 
 echo "== probe =="

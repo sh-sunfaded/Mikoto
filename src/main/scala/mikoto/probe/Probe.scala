@@ -36,7 +36,5 @@ object Probe:
     val ubd = readFirstLine("/proc/sys/kernel/unprivileged_bpf_disabled")
       .map(_.trim.toInt).getOrElse(-1)
     val candidates = Vector("bpftrace", "bcc", "memleak.py", "kmemleak", "valgrind", "heaptrack")
-    val tools = candidates.filter { t =>
-      Posix.runCaptureStdout(Vector("sh", "-c", "command -v " + t + " >/dev/null 2>&1 && echo yes"))._2.trim == "yes"
-    }.toSet
+    val tools = candidates.filter(t => Posix.which(t).isDefined).toSet
     Env(kernel, hasBtf, capsEff, kmemleakAvailable = kmemleak, unprivilegedBpfDisabled = ubd, tools)

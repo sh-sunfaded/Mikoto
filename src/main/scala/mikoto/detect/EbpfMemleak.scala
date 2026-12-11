@@ -48,8 +48,7 @@ object EbpfMemleak extends Detector:
     Posix.readAllLoop("/proc/" + pid + "/maps")
       .flatMap(_.linesIterator.map(_.trim.split("\\s+").last).find(p => p.contains("libc")))
 
-  private def hasBpftrace: Boolean =
-    Posix.runCaptureStdout(Vector("sh", "-c", "command -v bpftrace >/dev/null 2>&1 && echo yes"))._2.trim == "yes"
+  private def hasBpftrace: Boolean = Posix.which("bpftrace").isDefined
 
   /** bpftrace -f json の stdout から '{' で始まる行だけ拾って簡易パース (手スキャン)。 */
   private def parseJsonStacks(out: String): List[(Long, Vector[String])] =

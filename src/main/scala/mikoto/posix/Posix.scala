@@ -24,6 +24,7 @@ object Posix:
     def access(path: CString, mode: CInt): CInt = extern
 
   private val O_RDONLY = 0
+  private val X_OK = 1
   private val O_WRONLY = 1
   private val F_OK = 0
 
@@ -52,6 +53,17 @@ object Posix:
   def fileExists(path: String): Boolean = Zone.acquire { implicit z =>
     C.access(toCString(path), F_OK) == 0
   }
+
+  def executable(path: String): Boolean = Zone.acquire { implicit z =>
+    C.access(toCString(path), X_OK) == 0
+  }
+
+  /** PATH から実行ファイルの絶対パスを解決 (posix_spawn に相対名を渡すと PATH 探索されない環境があるため)。 */
+  def which(prog: String): Option[String] =
+    if prog.contains("/") then if executable(prog) then Some(prog) else None
+    else
+      val pathEnv = environPairs().find(_.startsWith("PATH=")).map(_.stripPrefix("PATH=")).getOrElse("")
+      pathEnv.split(":").toVector.filter(_.nonEmpty).map(d => d + "/" + prog).find(executable)
 
   def openForWrite(path: String): Option[Int] = Zone.acquire { implicit z =>
     val fd = C.open(toCString(path), O_WRONLY, 0)
@@ -107,7 +119,8 @@ object Posix:
         val readFd = fds(0)
         val writeFd = fds(1)
         val pid = alloc[CInt](1)
-        val rc = C.posix_spawn(pid, toCString(argv.head), null, null, argvArr, envArr)
+        val exe = which(argv.head).getOrElse(argv.head)
+        val rc = C.posix_spawn(pid, toCString(exe), null, null, argvArr, envArr)
         C.close(writeFd)
         if rc != 0 then
           C.close(readFd)
