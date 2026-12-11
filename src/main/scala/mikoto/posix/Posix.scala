@@ -15,6 +15,9 @@ object Posix:
     def close(fd: CInt): CInt = extern
     def pipe(fds: Ptr[CInt]): CInt = extern
     def dup2(oldfd: CInt, newfd: CInt): CInt = extern
+    def posix_spawn_file_actions_init(actions: Ptr[Byte]): CInt = extern
+    def posix_spawn_file_actions_adddup2(actions: Ptr[Byte], fd: CInt, newfd: CInt): CInt = extern
+    def posix_spawn_file_actions_destroy(actions: Ptr[Byte]): CInt = extern
     def posix_spawn(
         pid: Ptr[CInt], path: CString,
         fileActions: Ptr[Byte], attrp: Ptr[Byte],
@@ -92,8 +95,10 @@ object Posix:
       case Some(s) => s.split("\u0000").toVector.filter(_.nonEmpty)
       case None => Vector.empty
 
-  /** 子プロセスをposix_spawnで起動し stdout を全部取って返す。stderrは捨てる。
-    * (Scala 3.9 では非局所returnが使えないため if/else で畳む) */
+  /** 子プロセスをposix_spawnで起動し stdout を全部取って返す。stderrは継承(端末に出る)。
+    * (Scala 3.9 では非局所returnが使えないため if/else で畳む)。
+    * 【重要】file_actions で子の stdout(1) を pipe の write 端に dup2 する。
+    * これをしないと子の出力は端末に出てしまい、pipe からは何も読めない (EOF 即返り)。 */
   def runCaptureStdout(argv: Vector[String], envExtra: Map[String, String] = Map.empty): (Int, String) = Zone.acquire { implicit z =>
     if argv.isEmpty then (-1, "")
     else
@@ -119,8 +124,12 @@ object Posix:
         val readFd = fds(0)
         val writeFd = fds(1)
         val pid = alloc[CInt](1)
+        val actions = alloc[Byte](256) // posix_spawn_file_actions_t (glibcで約80B) 用の領域
+        C.posix_spawn_file_actions_init(actions)
+        C.posix_spawn_file_actions_adddup2(actions, writeFd, 1) // 1 = STDOUT_FILENO
         val exe = which(argv.head).getOrElse(argv.head)
-        val rc = C.posix_spawn(pid, toCString(exe), null, null, argvArr, envArr)
+        val rc = C.posix_spawn(pid, toCString(exe), actions, null, argvArr, envArr)
+        C.posix_spawn_file_actions_destroy(actions)
         C.close(writeFd)
         if rc != 0 then
           C.close(readFd)

@@ -9,7 +9,8 @@ import mikoto.probe.Env
   *   sum(arg0) を集計し、/proc/<pid>/maps の exe ベース + addr2line でファイル:行に還元する。
   *   スタック全体 (ustack) を map キーにすると、カーネルのスタック写像の都合で
   *   map_update_elem が E2BIG ("Argument list too long") になる環境があるため不使用。
-  * uprobe 先は /proc/<pid>/exe ではなく libc (malloc は libc 側) — /proc/<pid>/maps から解決する。 */
+  * uprobe 先は /proc/<pid>/exe ではなく libc (malloc は libc 側) — /proc/<pid>/maps から解決する。
+  * uprobe には pid フィルタを付け、対象プロセスの malloc だけを集計する (全プロセスだと無関係なキーだらけになる)。 */
 object EbpfMemleak extends Detector:
   def name = "ebpf-memleak"
 
@@ -27,9 +28,10 @@ object EbpfMemleak extends Detector:
     (Posix.which("bpftrace"), Posix.which("timeout"), libcPathOf(pid), exeInfoOf(pid)) match
       case (Some(bp), Some(to), Some(libc), exeInfo) =>
         // malloc 先頭では [sp] がリターンアドレス。これだけをキーに sum(arg0) を集計する。
+        // pid == <pid> で対象プロセスのみに絞る (uprobe は 기본全プロセス対象のため)。
         // interval で5秒後に exit するが、暴走対策に timeout 8 でも包む
         val script =
-          "uprobe:" + libc + ":malloc { $c = *((int64 *)reg(\"sp\")); @[$c] = sum(arg0); } " +
+          "uprobe:" + libc + ":malloc /pid == " + pid + "/ { $c = *((int64 *)reg(\"sp\")); @[$c] = sum(arg0); } " +
           "interval:s:5 { exit(); }"
         val (rc, out) = Posix.runCaptureStdout(Vector(to, "8", bp, "-e", script))
         if rc != 0 then Nil
@@ -44,7 +46,7 @@ object EbpfMemleak extends Detector:
                 confidence = 0.95,
                 sampledAtEpochMs = System.currentTimeMillis()
               ))
-          }
+          }.sortBy(f => -f.sizeBytes)
       case _ => Nil
 
   /** /proc/<pid>/maps から libc のパスを解決する (NixOS は /nix/store 経由でパスが一定しないため)。 */
