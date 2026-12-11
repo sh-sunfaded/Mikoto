@@ -12,7 +12,8 @@ type UprobeOpts = CStruct7[CSize, CString, CUnsignedLongLong, CChar, CChar, CCha
 
 /** libbpf 1.x 直叩き FFI。opaque pointer は Ptr[Byte] で扱う。 */
 @extern object Libbpf:
-  def bpf_object__open_buffer(buf: Ptr[Byte], size: CSize, name: CString): Ptr[Byte] = extern
+  // nixpkgs の libbpf は deprecated 化された bpf_object__open_buffer を削除済みのため open_mem を使う (opts=NULL はデフォルト)
+  def bpf_object__open_mem(buf: Ptr[Byte], size: CSize, opts: Ptr[Byte]): Ptr[Byte] = extern
   def libbpf_get_error(ptr: Ptr[Byte]): CLong = extern
   def bpf_object__load(obj: Ptr[Byte]): CInt = extern
   def bpf_object__find_program_by_name(obj: Ptr[Byte], name: CString): Ptr[Byte] = extern
