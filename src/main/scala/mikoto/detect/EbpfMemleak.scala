@@ -23,6 +23,9 @@ object EbpfMemleak extends Detector:
   /** libbpf経由のスキャン窓 (bpftrace フォールバックの interval:s:5 と同じ長さ)。 */
   private val ScanWindowMs = 5000L
 
+  /** このバイト数未満の caller 集約は in-flight ノイズとして捨てる (niri 実機で 1200B 程度の未開放が散見されたため)。 */
+  private val NoiseFloorBytes = 64L * 1024L
+
   def available(env: Env) =
     (env.capsEff.contains("CAP_BPF") || env.unprivilegedBpfDisabled == 0) &&
       (env.hasBtf || env.externalTools.contains("bpftrace"))
@@ -91,10 +94,9 @@ object EbpfMemleak extends Detector:
       else
         try
           Thread.sleep(ScanWindowMs)
-          readAllocs(Libbpf.bpf_map__fd(allocsMap)).flatMap { case (ptr, size, callerPc) =>
-            if size <= 0 then None
-            else Some(Finding(name, "outstanding-alloc", size, symbolizeStack(exeInfo, callerPc) :+ ("ptr=0x" + ptr.toHexString), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis()))
-          }.sortBy(f => -f.sizeBytes)
+          aggregate(readAllocs(Libbpf.bpf_map__fd(allocsMap))).map { case (callerPc, size, ptr) =>
+            Finding(name, "outstanding-alloc", size, symbolizeStack(exeInfo, callerPc) :+ ("ptr=0x" + ptr.toHexString), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis())
+          }
         finally
           links.foreach { case (_, l) => Libbpf.bpf_link__destroy(l) }
   }
@@ -177,18 +179,24 @@ object EbpfMemleak extends Detector:
         val (rc, out) = Posix.runCaptureStdout(Vector(to, "8", bp, "-e", script))
         if rc != 0 then Nil
         else
-          parseOutstanding(out).flatMap { case (ptr, size, callerPc) =>
-            if size <= 0 then None
-            else
-              Some(Finding(
-                detector = name, kind = "outstanding-alloc",
-                sizeBytes = size, stack = symbolizeStack(exeInfo, callerPc) :+ ("ptr=0x" + ptr.toHexString),
-                verdict = Verdict.DefinitelySuspect,
-                confidence = 0.95,
-                sampledAtEpochMs = System.currentTimeMillis()
-              ))
-          }.sortBy(f => -f.sizeBytes)
+          aggregate(parseOutstanding(out)).map { case (callerPc, size, ptr) =>
+            Finding(
+              detector = name, kind = "outstanding-alloc",
+              sizeBytes = size, stack = symbolizeStack(exeInfo, callerPc) :+ ("ptr=0x" + ptr.toHexString),
+              verdict = Verdict.DefinitelySuspect,
+              confidence = 0.95,
+              sampledAtEpochMs = System.currentTimeMillis()
+            )
+          }
       case _ => Nil
+
+  /** (ptr, size, caller) の生行を caller ごとに集約して (caller, size合計, 代表ptr) にし、
+    * ノイズ床未満を捨ててサイズ降順にする。 */
+  private def aggregate(rows: List[(Long, Long, Long)]): List[(Long, Long, Long)] =
+    rows.groupBy(_._3).toList
+      .map { case (caller, xs) => (caller, xs.map(_._2).sum, xs.head._1) }
+      .filter(_._2 >= NoiseFloorBytes)
+      .sortBy(r => -r._2)
 
   /** /proc/<pid>/maps から libc のパスを解決する (NixOS は /nix/store 経由でパスが一定しないため)。
     * 【罠】パス文字列の contains("libc") だと nix store のディレクトリ名 "...-glibc-2.44-57/lib/libpthread.so.0"
