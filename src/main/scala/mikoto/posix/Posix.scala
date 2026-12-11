@@ -80,48 +80,52 @@ object Posix:
       case Some(s) => s.split("\u0000").toVector.filter(_.nonEmpty)
       case None => Vector.empty
 
-  /** 子プロセスをposix_spawnで起動し stdout を全部取って返す。stderrは捨てる。 */
+  /** 子プロセスをposix_spawnで起動し stdout を全部取って返す。stderrは捨てる。
+    * (Scala 3.9 では非局所returnが使えないため if/else で畳む) */
   def runCaptureStdout(argv: Vector[String], envExtra: Map[String, String] = Map.empty): (Int, String) = Zone.acquire { implicit z =>
-    require(argv.nonEmpty)
-    val argvArr = alloc[CString](argv.size + 1)
-    var i = 0
-    while i < argv.size do
-      argvArr(i) = toCString(argv(i))
-      i += 1
-    argvArr(argv.size) = null
-    val envPairs = (environPairs().map { e =>
-      val idx = e.indexOf('=')
-      if idx > 0 then (e.substring(0, idx), e.substring(idx + 1)) else (e, "")
-    }.toMap ++ envExtra).toVector
-    val envArr = alloc[CString](envPairs.size + 1)
-    i = 0
-    while i < envPairs.size do
-      envArr(i) = toCString(envPairs(i)._1 + "=" + envPairs(i)._2)
-      i += 1
-    envArr(envPairs.size) = null
-    val fds = alloc[CInt](2)
-    if C.pipe(fds) != 0 then return (-1, "")
-    val readFd = fds(0)
-    val writeFd = fds(1)
-    val pid = alloc[CInt](1)
-    val rc = C.posix_spawn(pid, toCString(argv.head), null, null, argvArr, envArr)
-    C.close(writeFd)
-    if rc != 0 then
-      C.close(readFd)
-      return (-1, "")
-    val sb = new java.lang.StringBuilder
-    val buf = alloc[Byte](8192)
-    var n = C.read(readFd, buf, 8192.toUSize)
-    while n > 0 do
-      val arr = new Array[Byte](n.toInt)
-      var j = 0
-      while j < n.toInt do
-        arr(j) = !(buf + j)
-        j += 1
-      sb.append(new String(arr, "UTF-8"))
-      n = C.read(readFd, buf, 8192.toUSize)
-    C.close(readFd)
-    val status = alloc[CInt](1)
-    C.waitpid(pid(0), status, 0)
-    (waitStatusDecode(status(0)), sb.toString)
+    if argv.isEmpty then (-1, "")
+    else
+      val argvArr = alloc[CString](argv.size + 1)
+      var i = 0
+      while i < argv.size do
+        argvArr(i) = toCString(argv(i))
+        i += 1
+      argvArr(argv.size) = null
+      val envPairs = (environPairs().map { e =>
+        val idx = e.indexOf('=')
+        if idx > 0 then (e.substring(0, idx), e.substring(idx + 1)) else (e, "")
+      }.toMap ++ envExtra).toVector
+      val envArr = alloc[CString](envPairs.size + 1)
+      i = 0
+      while i < envPairs.size do
+        envArr(i) = toCString(envPairs(i)._1 + "=" + envPairs(i)._2)
+        i += 1
+      envArr(envPairs.size) = null
+      val fds = alloc[CInt](2)
+      if C.pipe(fds) != 0 then (-1, "")
+      else
+        val readFd = fds(0)
+        val writeFd = fds(1)
+        val pid = alloc[CInt](1)
+        val rc = C.posix_spawn(pid, toCString(argv.head), null, null, argvArr, envArr)
+        C.close(writeFd)
+        if rc != 0 then
+          C.close(readFd)
+          (-1, "")
+        else
+          val sb = new java.lang.StringBuilder
+          val buf = alloc[Byte](8192)
+          var n = C.read(readFd, buf, 8192.toUSize)
+          while n > 0 do
+            val arr = new Array[Byte](n.toInt)
+            var j = 0
+            while j < n.toInt do
+              arr(j) = !(buf + j)
+              j += 1
+            sb.append(new String(arr, "UTF-8"))
+            n = C.read(readFd, buf, 8192.toUSize)
+          C.close(readFd)
+          val status = alloc[CInt](1)
+          C.waitpid(pid(0), status, 0)
+          (waitStatusDecode(status(0)), sb.toString)
   }
