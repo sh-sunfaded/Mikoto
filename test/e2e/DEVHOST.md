@@ -44,14 +44,18 @@ unshare 方式 (手軽。NixOS は非特権ユーザ名前空間がデフォル�
 
 または systemd-nspawn 方式 (本格): ブート可能な最小ツリーを用意して nspawn で起動。
 
-## 4. ホスト側から mikoto で検査
+## 4. mikoto で検査 — まずは正本ランナーで一括実行
 
-    BIN=$(find target -type f -perm -u+x -not -path '*classes*' -not -name '*.o' | head -1)   #リンク済み実行ファイルを直接特定 (名前は sbt 'show Compile/nativeLink' でも確認可)
+    BIN=$(find target -type f -perm -u+x -not -path '*classes*' -not -name '*.o' | head -1)
+    clang -O0 -g -o /tmp/leaky test/fixtures/leaky.c
+    ./test/e2e/run-e2e.sh "$BIN" /tmp/leaky        # 中で sudo unshare 起動〜probe/trend/scan〜片付けまでやる
+
+手動でやる場合 (sudo は secure_path で PATH を落とすので `sudo env PATH="$PATH"` で回す):
+
     "$BIN" probe
-    sudo "$BIN" trend --pid $(pgrep -n leaky) --duration 10
-    sudo "$BIN" scan  --pid $(pgrep -n leaky)
+    sudo env PATH="$PATH" "$BIN" trend --pid $(pgrep -n leaky) --duration 10
+    sudo env PATH="$PATH" "$BIN" scan  --pid $(pgrep -n leaky)
 
-(sudo または AmbientCapability=CAP_BPF CAP_PERFMON 付きで実行)
 # ※bpftrace を検出させたい場合はこの nix shell 内で e2e を実行する (probe の externalTools に載る)
 
 ## 5. 検収基準 (SPEC.md §9 と同じ)
