@@ -28,7 +28,8 @@ boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
     sbt shutdown || true    # 【重要】sbt 2.x はバックグラウンドサーバを使い回す。
                             # 古いサーバは起動時の環境変数 (CPATH/LIBRARY_PATH) を引きずるので
                             # 必ず shutdown してから起動し直す (でないと gc/gc.h not found が消えない)
-    sbt nativeLink          # -> target/scala-3.9.x/mikoto-out (単一ネイティブバイナリ)
+    sbt nativeLink          # -> target/out/native0.5/scala-3.9.0/mikoto/mikoto-out (単一ネイティブバイナリ)
+                            # (sbt 2 + SN 0.5 系の出力パス。面倒なら: BIN=$(find target -name mikoto-out -type f | head -1))
 
 ## 2. 故意リークプロセスの準備
 
@@ -36,18 +37,19 @@ boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
 
 ## 3. 仮想環境 (名前空間隔離) で leaky を起動
 
-unshare 方式 (手軽):
+unshare 方式 (手軽。NixOS は非特権ユーザ名前空間がデフォルト無効なので sudo 必須):
 
-    unshare --fork --pid --mount-proc /tmp/leaky &
+    sudo unshare --fork --pid --mount-proc /tmp/leaky &
     # ※PID名前空間内のPIDではなくホスト側PIDを取るなら pgrep leaky
 
 または systemd-nspawn 方式 (本格): ブート可能な最小ツリーを用意して nspawn で起動。
 
 ## 4. ホスト側から mikoto で検査
 
-    ./mikoto-out probe
-    sudo ./mikoto-out trend --pid $(pgrep -n leaky) --duration 10
-    sudo ./mikoto-out scan  --pid $(pgrep -n leaky)
+    BIN=$(find target -name mikoto-out -type f | head -1)
+    "$BIN" probe
+    sudo "$BIN" trend --pid $(pgrep -n leaky) --duration 10
+    sudo "$BIN" scan  --pid $(pgrep -n leaky)
 
 (sudo または AmbientCapability=CAP_BPF CAP_PERFMON 付きで実行)
 
