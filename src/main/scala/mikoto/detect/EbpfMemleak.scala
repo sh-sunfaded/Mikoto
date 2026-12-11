@@ -6,7 +6,7 @@ import mikoto.posix.{Posix, Libbpf, UprobeOpts}
 import mikoto.probe.Env
 
 /** ユーザランドヒープリーク検出。
-  * 第一: libbpf 直叩き。ビルド時に単一バイナリへ埋め込んだ memleak.bpf.o を bpf_object__open_buffer で開き、
+  * 第一: libbpf 直叩き。ビルド時に単一バイナリへ埋め込んだ memleak.bpf.o を bpf_object__open_mem で開き、
   *   uprobe を libc の malloc に attach する。BPF 側で「呼び出し元リターンアドレスごとの sum(arg0)」を
   *   HASH map に集計させ、スキャン窓の最後にユーザランドから map を読み出す。対象 pid は config map 経由で渡す。
   * フォールバック: bpftrace 子プロセス (同じ caller-PC 集計を bpftrace にやらせる)。
@@ -57,7 +57,7 @@ object EbpfMemleak extends Detector:
     while i < bytes.length do
       buf(i) = bytes(i)
       i += 1
-    val obj = Libbpf.bpf_object__open_buffer(buf, bytes.length.toUSize, toCString("memleak.bpf.o"))
+    val obj = Libbpf.bpf_object__open_mem(buf, bytes.length.toUSize, null) // open_buffer は nixpkgs libbpf で削除済み
     if obj == null || Libbpf.libbpf_get_error(obj) != 0 then null
     else obj
   }
