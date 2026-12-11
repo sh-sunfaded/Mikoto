@@ -20,9 +20,13 @@ boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
     GC_DEV=$(nix build 'nixpkgs#boehmgc^dev' --no-link --print-out-paths)
     export CPATH="$GC_DEV/include${CPATH:+:$CPATH}"
     # ライブラリ: リンク対象すべての out output の lib
+    # ※libbpf 等は .so シンボリックリンクが dev output 側にあるので dev の lib も LIBRARY_PATH に入れる
+    #   (out だけだと -lbpf が undefined reference になる)
     for p in boehmgc libbpf elfutils zlib zstd; do
       out=$(nix build "nixpkgs#$p^out" --no-link --print-out-paths)
       export LIBRARY_PATH="$out/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+      dev=$(nix build "nixpkgs#$p^dev" --no-link --print-out-paths 2>/dev/null || true)
+      if [ -n "$dev" ] && [ -d "$dev/lib" ]; then export LIBRARY_PATH="$dev/lib:$LIBRARY_PATH"; fi
     done
 
 ## 1. mikoto のビルド
