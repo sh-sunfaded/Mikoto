@@ -126,6 +126,7 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 ## 7. 配布
 
 - 単一ネイティブバイナリ (起動 ms オーダー、「1コマンド実行」に合致)
+- 開発環境: flake.nix の devShell (`nix develop`) にビルド依存一式 (jdk17/sbt/clang/libbpf/bpftrace/elfutils/zlib/zstd/boehmgc/binutils + boehmgc ヘッダの CPATH とライブラリパス)。パッケージ derivation は sbt の依存取得がネットワーク前提のため未実装 (2026-12-12)
 - devhost (NixOS) 向け: nix derivation + autoPatchelfHook (buildInputs: libbpf, elfutils, zlib, zstd)
 - FHS系ディストロ向け: 動的リンクバイナリをそのまま
 - 静的 musl 版は未決 (SCALANATIVE_LINKING_OPTIONS で詰める)
@@ -134,7 +135,7 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 
 - **LGPL-3.0-only** (LICENSE ファイル全文)。scala-linear / ai-terminal-mcp と統一
 - 2026-12-11 本人指示「MPLになってるのは間違い」→ MPL は採用しない。repo作成時にMPL-2.0が勝手についてくる場合はLGPL-3.0-onlyで差し替える (scala-linearと同じ運用)
-- リンクするCライブラリのライセンス: libbpf=BSD-2-Clause側、zstd=BSD-3-Clause側、elfutils=LGPL-3.0+側、zlib=zlibライセンス。NOTICE同梱はリリース前の未決
+- リンクするCライブラリのライセンス: libbpf=BSD-2-Clause側、zstd=BSD-3-Clause側、elfutils=LGPL-3.0+側、zlib=zlibライセンス、Boehm GC=MIT類似。**NOTICE同梱は決定 (v0.1.0 で NOTICE.md 同梱、2026-12-12)**
 - BPF オブジェクトの LICENSE は `GPL` (probe_read_user が gpl_only のため。バイナリ全体の LGPL とは別物)
 
 ## 9. テスト戦略 (2026-12-11 本人指示: 実機で仮想環境を立てて故意リークを検出する形が正本)
@@ -151,7 +152,7 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 1. ビルドツール: sbt 2.1.2 (現状) vs scala-cli
 2. JSON: 自前ミニ出力 (現状) vs ujson (upickle)
 3. 公式配布: 動的 (nix/FHS) vs 静的 musl
-4. ライセンス NOTICE 同梱の最終確認
+4. ~~ライセンス NOTICE 同梱の最終確認~~ → **決定済み**: NOTICE.md を同梱 (v0.1.0、2026-12-12)
 5. trend サンプルの judge への受け渡し (Finding埋め込み vs 別チャネル)
 6. CLIコマンド名の最終形 (`mikoto` で確定か)
 
@@ -162,4 +163,5 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: **未開放 (outstanding) 方式へ全面改訂** (c426137〜3da59b3): entry/uretprobe で ptr 記録、free で削除、caller 集約 + 64KiB ノイズ床。gross 方式は実機 niri で 12.4MB/5s の誤検出が出たため廃止。実機検証: niri=Clean exit=0、leaky=DefinitelySuspect exit=1 (sizeBytes=5242880, leaky.c:18)
 - 2026-12-12: **全プロセス一括スキャン実装** (67fec76〜b79bf52): `scan` に --pid 無しで Target.AllProcesses (config pid=0)、シンボル還元は全 pid の maps 走査 + /proc/<pid>/exe 優先。拡張e2e PASS=15 FAIL=0、実機 scan-all で pid 付き検出を確認
 - 2026-12-12: 罠追加 — 埋め込み .o 肥大で単一 Array リテラルが 64KB <clinit> 制限に引っかかる → 8192B チャンク分割メソッド方式 (9f4fcd4)。doc コメント内の `/proc/*/maps` が `*/` で unclosed comment (b79bf52 で修正)。libc 誤認 (glibc ディレクトリ名に釣られ libpthread 採用) はファイル名ベース判定で修正 (74d1e91)
+- 2026-12-12: **リリース準備** (v0.1.0): NOTICE.md 同梱決定、CHANGELOG.md 追加、flake.nix (devShell) 追加、SPEC §7/§8/§10 更新。tag `v0.1.0` と GitHub Release の作成は権限の都合上手動で行う (リリースノートは CHANGELOG.md の v0.1.0 節を流用)
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま
