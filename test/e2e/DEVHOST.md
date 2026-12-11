@@ -108,3 +108,24 @@ BPF は malloc/calloc/realloc の 3uprobe 対応に拡張済み (on_malloc/on_ca
     bash test/e2e/run-e2e-extended.sh "$BIN"
 
 期待: `結果: PASS=13 FAIL=0` (A:3, B:2, C:2, D:2, E:2, F:2)
+
+## 8. 未開放 (outstanding) 方式への改訂 (2026-12-12)
+
+実機の非リークプロセス (niri) で「要求バイト総和 (gross)」方式が 12.4MB/5s の誤検出を出したため、
+リーク判定を「現時点で未開放のアロケーション」に改訂した。
+
+- BPF: malloc/calloc/realloc の entry uprobe で {size, caller} を pending (key=pid_tgid) へ保存、
+  uretprobe で返り値 ptr が非0なら allocs (key=ptr, value={size, caller, oldptr}) へ記録。
+  free の uprobe と realloc の旧 ptr で allocs から delete。残ったものだけがリーク候補
+- Scala: entry/uretprobe を各シンボルで attach (uretprobe は attach_uprobe の retprobe=1、
+  UprobeOpts では _4 が retprobe フラグ、_3 は offset)、allocs の value は struct alloc_info なので
+  先頭16バイトだけ読む。stack には ptr=0x… も付く
+- bpftrace フォールバックも同じ outstanding 方式 (@a[ptr]=size, @ac[ptr]=caller, freeでdelete)
+
+検証 (devhost):
+
+    # 拡張e2eは従来どおり (leaky は free しないので outstanding ≈ gross で 5MiB 前後のまま PASS=13 想定)
+    bash test/e2e/run-e2e-extended.sh "$BIN"
+
+    # 実機の非リークプロセス (niri) は今度は Clean か、あってもごく小さい findings のはず
+    sudo env PATH="$PATH" "$BIN" scan --pid "$(pgrep -n -x niri)"
