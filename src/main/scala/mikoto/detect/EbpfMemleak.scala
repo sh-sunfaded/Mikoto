@@ -113,12 +113,19 @@ object EbpfMemleak extends Detector:
     Posix.which("nm") match
       case Some(nm) =>
         val (rc, out) = Posix.runCaptureStdout(Vector(nm, "-D", "--defined-only", libc))
-        if rc != 0 then None
+        if rc != 0 then
+          Console.err.println(s"mikoto: nm rc=$rc out=${out.take(200)}")
+          None
         else
-          out.linesIterator.map(_.trim.split("\\s+")).collectFirst {
-            case f if f.length >= 3 && f(2) == "malloc" => java.lang.Long.parseUnsignedLong(f(0), 16)
+          val names = Set("malloc", "__libc_malloc")
+          val r = out.linesIterator.map(_.trim.split("\\s+")).collectFirst {
+            case f if f.length >= 3 && names(f(2)) => java.lang.Long.parseUnsignedLong(f(0), 16)
           }
-      case None => None
+          if r.isEmpty then Console.err.println("mikoto: nm -D に malloc 無し。先頭5行: " + out.linesIterator.take(5).mkString(" | "))
+          r
+      case None =>
+        Console.err.println("mikoto: nm が PATH に無い")
+        None
 
   /** allocs HASH map を総なめして (callerPc -> sumBytes) の一覧を読む。 */
   private def readAllocs(fd: CInt): List[(Long, Long)] = Zone.acquire { implicit z =>
