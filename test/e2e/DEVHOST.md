@@ -6,10 +6,13 @@
 
 ## 0. 前提ツール (nix shell で一時導入)
 
-    nix shell nixpkgs#jdk17 nixpkgs#sbt nixpkgs#clang nixpkgs#libbpf nixpkgs#bpftrace nixpkgs#elfutils nixpkgs#zlib nixpkgs#zstd nixpkgs#boehmgc
+    nix shell nixpkgs#jdk17 nixpkgs#sbt nixpkgs#clang nixpkgs#libbpf nixpkgs#bpftrace nixpkgs#elfutils nixpkgs#zlib nixpkgs#zstd nixpkgs#boehmgc nixpkgs#binutils
+
+# ※binutils は scan の caller-PC 還元で使う addr2line 用。これが無いとスタックは
+#   "exe+0xOFFSET (unsymbolized)"止まりになる (leaky.c:行 までは還元されない)
 
 boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
-`nix shell` は NIX_CFLAGS_COMPILE / NIX_LDFLAGS を設定しないことがあり、unwrapped clang はそれらを読まない。
+`nix shell` は NIX_CFLAGS_COMPILE / NIX_LDFLAGS を設定しないことがあるため、unwrapped clang はそれらを読まない。
 確実にするため store パスを `nix build --print-out-paths` で直接取り、CPATH / LIBRARY_PATH に入れる
 (これを忘れると 'gc/gc.h' not found や -lbpf not found になる):
 
@@ -28,7 +31,7 @@ boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
     sbt shutdown || true    # 【重要】sbt 2.x はバックグラウンドサーバを使い回す。
                             # 古いサーバは起動時の環境変数 (CPATH/LIBRARY_PATH) を引きずるので
                             # 必ず shutdown してから起動し直す (でないと gc/gc.h not found が消えない)
-    sbt nativeLink          # -> target/out/native0.5/scala-3.9.0/mikoto/mikoto-out (単一ネイティブバイナリ)
+    sbt nativeLink          # -> target/out/native0.5/scala-3.9.0/mikoto/mikoto (単一ネイティブバイナリ)
                             # (sbt 2 + SN 0.5 系の出力パス。面倒なら: BIN=$(find target -type f -perm -u+x -not -path '*classes*' -not -name '*.o' | head -1)   #リンク済み実行ファイルを直接特定 (名前は sbt 'show Compile/nativeLink' でも確認可))
 
 ## 2. 故意リークプロセスの準備
@@ -48,7 +51,7 @@ unshare 方式 (手軽。NixOS は非特権ユーザ名前空間がデフォル�
 
     BIN=$(find target -type f -perm -u+x -not -path '*classes*' -not -name '*.o' | head -1)
     clang -O0 -g -o /tmp/leaky test/fixtures/leaky.c
-    bash test/e2e/run-e2e.sh   # 実行ビット無くても動くよう bash 経由で "$BIN" /tmp/leaky        # 中で sudo unshare 起動〜probe/trend/scan〜片付けまでやる
+    bash test/e2e/run-e2e.sh "$BIN" /tmp/leaky   # 実行ビット無くても動くよう bash 経由で。中で sudo unshare 起動〜probe/trend/scan〜片付けまでやる
 
 手動でやる場合 (sudo は secure_path で PATH を落とすので `sudo env PATH="$PATH"` で回す):
 
@@ -64,6 +67,14 @@ unshare 方式 (手軽。NixOS は非特権ユーザ名前空間がデフォル�
 - scan (eBPF有効環境): verdict が DefinitelySuspect、stack に leaky.c の malloc 行が出る
 - 終了コードが 1 (疑いあり)
 
+### scan の eBPF フォールバック方式 (2026-12-11 変更)
+
+- ustack を map キーにする方式は廃止 (カーネルのスタック写像の都合で map_update_elem が
+  E2BIG "Argument list too long" になる環境があるため)。
+- 現在は `uprobe:libc:malloc { $c = *((int64 *)reg("sp")); @[$c] = sum(arg0); }` で
+  呼び出し元リターンアドレスごとの要求バイト合計だけを取り、/proc/<pid>/maps の exe ベースから
+  vaddr を計算して addr2line にかけ、leaky.c:行 に還元している
+
 ## 6.片付け
 
-    sudo pkill leaky; unshare の残プロセスがいれば sudo kill   # leaky は sudo unshare 配下で root 起動のため sudo 必須
+    sudo pkill -x leaky; unshare の残プロセスがいれば sudo kill   # leaky は sudo unshare 配下で root 起動のため sudo 必須
