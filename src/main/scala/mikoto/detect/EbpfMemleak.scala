@@ -5,7 +5,10 @@ import mikoto.probe.Env
 
 /** ユーザランドヒープリーク検出。
   * 第一: libbpf 直叩き (memleak.bpf.c をロード)。現状スタブ。
-  * フォールバック: bpftrace -f json を子プロセスで起動し stdout の '{' 行だけパース。
+  * フォールバック: bpftrace 子プロセスで malloc の「呼び出し元リターンアドレス」だけをキーに
+  *   sum(arg0) を集計し、/proc/<pid>/maps の exe ベース + addr2line でファイル:行に還元する。
+  *   スタック全体 (ustack) を map キーにすると、カーネルのスタック写像の都合で
+  *   map_update_elem が E2BIG ("Argument list too long") になる環境があるため不使用。
   * uprobe 先は /proc/<pid>/exe ではなく libc (malloc は libc 側) — /proc/<pid>/maps から解決する。 */
 object EbpfMemleak extends Detector:
   def name = "ebpf-memleak"
@@ -21,24 +24,27 @@ object EbpfMemleak extends Detector:
 
   private def runBpftrace(pid: Int): List[Finding] =
     // TODO: libbpf 直叩き本実装 (現状は bpftrace 子プロセスフォールバックのみ)
-    (Posix.which("bpftrace"), Posix.which("timeout"), libcPathOf(pid)) match
-      case (Some(bp), Some(to), Some(libc)) =>
-        // ustack は深さ制限しないと map_update_elem で「Argument list too long」になる。
+    (Posix.which("bpftrace"), Posix.which("timeout"), libcPathOf(pid), exeInfoOf(pid)) match
+      case (Some(bp), Some(to), Some(libc), exeInfo) =>
+        // malloc 先頭では [sp] がリターンアドレス。これだけをキーに sum(arg0) を集計する。
         // interval で5秒後に exit するが、暴走対策に timeout 8 でも包む
         val script =
-          "uprobe:" + libc + ":malloc { @[ustack(8)] = count(); } " +
+          "uprobe:" + libc + ":malloc { $c = *((int64 *)reg(\"sp\")); @[$c] = sum(arg0); } " +
           "interval:s:5 { exit(); }"
-        val (rc, out) = Posix.runCaptureStdout(Vector(to, "8", bp, "-f", "json", "-e", script))
+        val (rc, out) = Posix.runCaptureStdout(Vector(to, "8", bp, "-e", script))
         if rc != 0 then Nil
         else
-          parseJsonStacks(out).map { case (size, stack) =>
-            Finding(
-              detector = name, kind = "alloc-stack",
-              sizeBytes = size, stack = stack,
-              verdict = Verdict.DefinitelySuspect,
-              confidence = 0.95,
-              sampledAtEpochMs = System.currentTimeMillis()
-            )
+          parseCallerSums(out).flatMap { case (callerPc, bytes) =>
+            if bytes <= 0 then None
+            else
+              Some(Finding(
+                detector = name, kind = "alloc-caller",
+                sizeBytes = bytes, stack = symbolizeStack(exeInfo, callerPc),
+                verdict = Verdict.DefinitelySuspect,
+                confidence = 0.95,
+                sampledAtEpochMs = System.currentTimeMillis()
+              ))
+          }
       case _ => Nil
 
   /** /proc/<pid>/maps から libc のパスを解決する (NixOS は /nix/store 経由でパスが一定しないため)。 */
@@ -46,40 +52,62 @@ object EbpfMemleak extends Detector:
     Posix.readAllLoop("/proc/" + pid + "/maps")
       .flatMap(_.linesIterator.map(_.trim.split("\\s+").last).find(p => p.contains("libc")))
 
-  private def hasBpftrace: Boolean = Posix.which("bpftrace").isDefined
+  /** /proc/<pid>/maps で最初のファイル付き行 (offset 0) = PIE の exe ベース。パスとベースを返す。 */
+  private def exeInfoOf(pid: Int): Option[(String, Long)] =
+    Posix.readAllLoop("/proc/" + pid + "/maps").flatMap { s =>
+      s.linesIterator.map(_.trim).filter(_.contains("/")).find { l =>
+        val f = l.split("\\s+")
+        f.length >= 6 && f(2) == "00000000"
+      }.map { l =>
+        val f = l.split("\\s+")
+        val base = java.lang.Long.parseUnsignedLong(f(0).split("-")(0), 16)
+        (f.drop(5).mkString(" "), base)
+      }
+    }
 
-  /** bpftrace -f json の stdout から '{' で始まる行だけ拾って簡易パース (手スキャン)。 */
-  private def parseJsonStacks(out: String): List[(Long, Vector[String])] =
-    out.linesIterator.filter(_.trim.startsWith("{")).flatMap { line =>
-      for
-        size <- extractLong(line, "\"size\"").orElse(extractLong(line, "\"count\"")).orElse(extractTrailingNumber(line))
-        stacks <- extractStringArray(line, "\"ustack\"")
-        if stacks.nonEmpty
-      yield (size, stacks)
+  /** bpftrace テキスト出力から "@[<callerPc>]: <sum>" 行を拾う (手スキャン)。 */
+  private def parseCallerSums(out: String): List[(Long, Long)] =
+    val re = "@\\[(0x[0-9a-fA-F]+|-?[0-9]+)\\]\\s*:\\s*(-?[0-9]+)".r
+    out.linesIterator.flatMap { line =>
+      re.findFirstMatchIn(line).map { m =>
+        val pc =
+          if m.group(1).startsWith("0x") then java.lang.Long.parseUnsignedLong(m.group(1).substring(2), 16)
+          else m.group(1).toLong
+        (pc, m.group(2).toLong)
+      }
     }.toList
 
-  private def extractLong(s: String, key: String): Option[Long] =
-    val i = s.indexOf(key)
-    if i < 0 then None
-    else
-      val rest = s.substring(i + key.length).dropWhile(c => c == ':' || c == ' ')
-      val digits = rest.takeWhile(_.isDigit)
-      if digits.isEmpty then None else Some(digits.toLong)
+  /** リターンアドレスを exe ベースで引いて addr2line にかけ、stack 文字列に還元する。 */
+  private def symbolizeStack(exeInfo: Option[(String, Long)], callerPc: Long): Vector[String] =
+    exeInfo match
+      case Some((exe, base)) =>
+        val vaddr = callerPc - base - 1L // call 命令そのものに乗せるため -1
+        if vaddr < 0 then Vector("caller=0x" + callerPc.toHexString + " (outside exe)")
+        else
+          symbolize(exe, vaddr) match
+            case Some((func, fileLine)) =>
+              Vector(fileLine + " (" + func + ")", "at " + exe + "+0x" + vaddr.toHexString + " caller=0x" + callerPc.toHexString)
+            case None =>
+              Vector(exe + "+0x" + vaddr.toHexString + " (unsymbolized)", "caller=0x" + callerPc.toHexString)
+      case None =>
+        Vector("caller=0x" + callerPc.toHexString + " (exe base unknown)")
 
-  private def extractTrailingNumber(s: String): Option[Long] =
-    val t = s.reverse.dropWhile(!_.isDigit).takeWhile(_.isDigit).reverse
-    if t.isEmpty then None else Some(t.toLong)
-
-  private def extractStringArray(s: String, key: String): Option[Vector[String]] =
-    val i = s.indexOf(key)
-    if i < 0 then None
-    else
-      val open = s.indexOf('[', i)
-      val close = s.indexOf(']', open)
-      if open < 0 || close < 0 then None
-      else
-        val body = s.substring(open + 1, close)
-        val items = body.split(",").toVector
-          .map(_.trim.stripPrefix("\"").stripSuffix("\""))
-          .filter(_.nonEmpty)
-        Some(items)
+  /** addr2line 優先、無ければ llvm-symbolizer。どちらも無ければ None。 */
+  private def symbolize(exe: String, vaddr: Long): Option[(String, String)] =
+    val hex = "0x" + vaddr.toHexString
+    Posix.which("addr2line") match
+      case Some(a2l) =>
+        val (rc, out) = Posix.runCaptureStdout(Vector(a2l, "-f", "-C", "-e", exe, hex))
+        if rc == 0 then
+          val ls = out.linesIterator.toVector
+          if ls.size >= 2 then Some((ls(0).trim, ls(1).trim)) else None
+        else None
+      case None =>
+        Posix.which("llvm-symbolizer") match
+          case Some(ls) =>
+            val (rc, out) = Posix.runCaptureStdout(Vector(ls, "--obj=" + exe, hex))
+            if rc == 0 then
+              val ls2 = out.linesIterator.toVector
+              if ls2.size >= 2 then Some((ls2(0).trim, ls2(1).trim)) else None
+            else None
+          case None => None
