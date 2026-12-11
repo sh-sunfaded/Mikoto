@@ -49,6 +49,14 @@ struct {
     __type(value, __u64);
 } allocs SEC(".maps");
 
+/* dbg: key=0 に ctx->sp, key=1 に probe_read_user の rc を記録 (caller=0x0 問題の切り分け用) */
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __uint(max_entries, 2);
+    __type(key, __u32);
+    __type(value, __u64);
+} dbg SEC(".maps");
+
 SEC("uprobe/malloc")
 int on_malloc(struct pt_regs *ctx) {
     __u32 zero = 0;
@@ -56,7 +64,13 @@ int on_malloc(struct pt_regs *ctx) {
     if (!target) return 0;
     if ((bpf_get_current_pid_tgid() >> 32) != *target) return 0; /* 対象プロセス以外は捨てる */
     __u64 retaddr = 0;
-    bpf_probe_read_user(&retaddr, sizeof(retaddr), (void *)PT_REGS_SP(ctx)); /* [sp] = リターンアドレス */
+    __u64 sp = PT_REGS_SP(ctx);
+    long rc = bpf_probe_read_user(&retaddr, sizeof(retaddr), (void *)sp); /* [sp] = リターンアドレス */
+    __u32 k0 = 0, k1 = 1;
+    __u64 *d0 = bpf_map_lookup_elem(&dbg, &k0);
+    if (d0) *d0 = sp;
+    __u64 *d1 = bpf_map_lookup_elem(&dbg, &k1);
+    if (d1) *d1 = (__u64)rc;
     __u64 size = (__u64)PT_REGS_PARM1(ctx);
     __u64 *v = bpf_map_lookup_elem(&allocs, &retaddr);
     if (v) __sync_fetch_and_add(v, size);
