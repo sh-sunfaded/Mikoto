@@ -4,14 +4,10 @@ import scala.scalanative.unsafe.*
 import scala.scalanative.unsigned.*
 
 /** OSへの唯一の入口。posixlib優先、不足分のみ自前@extern。
-  * /proc・/sysは必ず readAllLoop で読む (Files.readAllBytes は信用できない)。 */
+  * /proc・/sysは必ず readAllLoop で読む (Files.readAllBytes は信用できない。
+  * scala-native #5238: /procで空、/sysで例外のことあり)。 */
 object Posix:
-  // ---- libc @extern ----
   @extern private object C:
-    @name("posix_openpt") def openpt(flags: CInt): CInt = extern
-    @name("posix_grantpt") def grantpt(fd: CInt): CInt = extern
-    @name("posix_unlockpt") def unlockpt(fd: CInt): CInt = extern
-    @name("posix_ptsname") def ptsname(fd: CInt): CString = extern
     def open(path: CString, flags: CInt, mode: CInt): CInt = extern
     def read(fd: CInt, buf: Ptr[Byte], count: CSize): CSSize = extern
     def write(fd: CInt, buf: Ptr[Byte], count: CSize): CSSize = extern
@@ -19,21 +15,15 @@ object Posix:
     def pipe(fds: Ptr[CInt]): CInt = extern
     def dup2(oldfd: CInt, newfd: CInt): CInt = extern
     def posix_spawn(
-        pid: Ptr[PosixPid], path: CString,
+        pid: Ptr[CInt], path: CString,
         fileActions: Ptr[Byte], attrp: Ptr[Byte],
         argv: Ptr[CString], envp: Ptr[CString]
     ): CInt = extern
-    def waitpid(pid: PosixPid, status: Ptr[CInt], options: CInt): PosixPid = extern
-    def kill(pid: PosixPid, sig: CInt): CInt = extern
-    def getpid(): PosixPid = extern
-    def getppid(): PosixPid = extern
+    def waitpid(pid: CInt, status: Ptr[CInt], options: CInt): CInt = extern
     def access(path: CString, mode: CInt): CInt = extern
-    def strerror(errnum: CInt): CString = extern
 
-  type PosixPid = CInt
   private val O_RDONLY = 0
   private val O_WRONLY = 1
-  private val O_RDWR   = 2
   private val F_OK = 0
 
   /** /proc・/sysなど「readがEOFで0を返す」系をreadループで読む。 */
@@ -62,8 +52,33 @@ object Posix:
   def fileExists(path: String): Boolean =
     C.access(toCString(path), F_OK) == 0
 
-  /** 子プロセスをposix_spawnで起動し、stdoutを全部取って返す。stderrは捨てる。
-    * bpftrace -f json の「stdoutに非JSON警告が混ざる」対策は呼び出し側で。 */
+  def openForWrite(path: String): Option[Int] =
+    val fd = C.open(toCString(path), O_WRONLY, 0.toUInt)
+    if fd < 0 then None else Some(fd)
+
+  def writeAll(fd: Int, s: String): Unit =
+    val bytes = s.getBytes("UTF-8")
+    val buf = alloc[Byte](bytes.length)
+    var i = 0
+    while i < bytes.length do
+      !(buf + i) = bytes(i)
+      i += 1
+    C.write(fd, buf, bytes.length.toUSize)
+    dealloc(buf)
+
+  def closeFd(fd: Int): Unit = C.close(fd)
+
+  /** waitpid の status を自前デコード (WIFEXITED/WEXITSTATUS はマクロなので extern 不可)。 */
+  def waitStatusDecode(status: Int): Int =
+    if (status & 0x7f) == 0 then (status >> 8) & 0xff else -1
+
+  /** 子プロセスの環境は /proc/self/environ (ヌル区切り) から自前で読む。 */
+  private def environPairs(): Vector[String] =
+    readAllLoop("/proc/self/environ") match
+      case Some(s) => s.split("\u0000").toVector.filter(_.nonEmpty)
+      case None => Vector.empty
+
+  /** 子プロセスをposix_spawnで起動し stdout を全部取って返す。stderrは捨てる。 */
   def runCaptureStdout(argv: Vector[String], envExtra: Map[String, String] = Map.empty): (Int, String) =
     require(argv.nonEmpty)
     val argvArr = alloc[CString](argv.size + 1)
@@ -72,8 +87,10 @@ object Posix:
       set(argvArr + i, toCString(argv(i)))
       i += 1
     set(argvArr + argv.size, null)
-    val env0 = java.lang.System.getenv()
-    val envPairs = (env0.asScala.toMap ++ envExtra).toVector
+    val envPairs = (environPairs().map { e =>
+      val idx = e.indexOf('=')
+      if idx > 0 then (e.substring(0, idx), e.substring(idx + 1)) else (e, "")
+    }.toMap ++ envExtra).toVector
     val envArr = alloc[CString](envPairs.size + 1)
     i = 0
     while i < envPairs.size do
@@ -84,11 +101,12 @@ object Posix:
     if C.pipe(fds) != 0 then return (-1, "")
     val readFd = !(fds + 0)
     val writeFd = !(fds + 1)
-    val pid = alloc[PosixPid](1)
+    val pid = alloc[CInt](1)
     val rc = C.posix_spawn(pid, toCString(argv.head), null, null, argvArr, envArr)
     C.close(writeFd)
     if rc != 0 then
       C.close(readFd)
+      dealloc(fds); dealloc(pid); dealloc(argvArr); dealloc(envArr)
       return (-1, "")
     val sb = new java.lang.StringBuilder
     val buf = alloc[Byte](8192)
@@ -105,7 +123,6 @@ object Posix:
     dealloc(buf)
     val status = alloc[CInt](1)
     C.waitpid(!pid, status, 0)
+    val code = waitStatusDecode(!status)
     dealloc(fds); dealloc(pid); dealloc(argvArr); dealloc(envArr); dealloc(status)
-    (if C.WIFEXITED(!status) then C.WEXITSTATUS(!status) else -1, sb.toString)
-
-  extension (p: PosixPid) def raw: CInt = p
+    (code, sb.toString)
