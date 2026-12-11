@@ -92,22 +92,20 @@ object EbpfMemleak extends Detector:
     * -EINVAL になるため従来通りフォールバック扱い。pid=0 は「自プロセス」に張られるので使わない。 */
   private def attachUprobe(prog: Ptr[Byte], libc: String): Ptr[Byte] = Zone.acquire { implicit z =>
     def ok(l: Ptr[Byte]) = l != null && Libbpf.libbpf_get_error(l) == 0
+    def byFuncName: Ptr[Byte] =
+      val opts = alloc[UprobeOpts](1)
+      opts._1 = sizeof[UprobeOpts]
+      opts._2 = toCString("malloc")
+      val l = Libbpf.bpf_program__attach_uprobe_opts(prog, 0, toCString(libc), 0.toULong, opts)
+      if ok(l) then l else null
     mallocOffsetOf(libc) match
       case Some(off) =>
         val l = Libbpf.bpf_program__attach_uprobe(prog, 0, -1, toCString(libc), off.toULong)
-        if ok(l) then return l
-        Console.err.println(s"mikoto: attach_uprobe(offset=0x${off.toHexString}) failed, trying func_name")
-        val opts = alloc[UprobeOpts](1)
-        opts._1 = sizeof[UprobeOpts]
-        opts._2 = toCString("malloc")
-        val l2 = Libbpf.bpf_program__attach_uprobe_opts(prog, 0, toCString(libc), 0.toULong, opts)
-        if ok(l2) then l2 else null
-      case None =>
-        val opts = alloc[UprobeOpts](1)
-        opts._1 = sizeof[UprobeOpts]
-        opts._2 = toCString("malloc")
-        val l2 = Libbpf.bpf_program__attach_uprobe_opts(prog, 0, toCString(libc), 0.toULong, opts)
-        if ok(l2) then l2 else null
+        if ok(l) then l
+        else
+          Console.err.println(s"mikoto: attach_uprobe(offset=0x${off.toHexString}) failed, trying func_name")
+          byFuncName
+      case None => byFuncName
   }
 
   /** nm -D で libc 内の malloc シンボルのオフセットを解決する。 */
