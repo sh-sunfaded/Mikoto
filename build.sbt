@@ -17,7 +17,7 @@ lazy val root = (project in file("."))
   .enablePlugins(ScalaNativePlugin)
   .settings(
     name := "mikoto",
-    compileBpfObj := {
+    compileBpfObj := Def.uncached { // sbt 2.x はキャッシュ付きタスクの出力に File を許さないので uncached で囲む
       val log = streams.value.log
       val bpfSrc = (Compile / sourceDirectory).value / "main" / "resources" / "bpf" / "memleak.bpf.c"
       val outDir = target.value / "bpf"
