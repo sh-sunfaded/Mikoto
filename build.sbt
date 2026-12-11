@@ -37,15 +37,35 @@ lazy val root = (project in file("."))
       val rc = Seq("clang", "clang-unwrapped").map(run1).find(_ == 0).getOrElse(-1)
       if (rc != 0) sys.error("clang -target bpf failed for memleak.bpf.c (unwrapped clang with BPF backend required: e.g. nix shell nixpkgs#llvmPackages.clang-unwrapped)")
       val bytes = java.nio.file.Files.readAllBytes(obj.toPath)
+      // 【重要】全バイトを単一の Array[Byte](...) リテラルにすると <clinit> が 64KB メソッド制限を超え
+      // "Method too large" になる (3uprobe化で .o が肥大したため 2026-12-12 に発覚)。
+      // そのためチャンクごとに別メソッド (chunkN(): Array[Byte]) へ分割し、
+      // memleakBpfO はそれらを System.arraycopy で連結して組み立てる。
+      val Chunk = 8192
+      val nChunks = (bytes.length + Chunk - 1) / Chunk
       val sb = new java.lang.StringBuilder
-      sb.append("package mikoto.detect\n\n/** 自動生成: memleak.bpf.c を clang -target bpf で .o 化したバイト列。 */\nobject EmbeddedBpf:\n  val memleakBpfO: Array[Byte] = Array[Byte](")
-      var i = 0
-      while (i < bytes.length) {
-        if (i > 0) sb.append(',')
-        sb.append(bytes(i).toInt)
-        i += 1
+      sb.append("package mikoto.detect\n\n/** 自動生成: memleak.bpf.c を clang -target bpf で .o 化したバイト列 (チャンク分割)。 */\nobject EmbeddedBpf:\n")
+      var c = 0
+      while (c < nChunks) {
+        val from = c * Chunk
+        val to = math.min(bytes.length, from + Chunk)
+        sb.append(s"  private def chunk$c(): Array[Byte] = Array[Byte](")
+        var i = from
+        while (i < to) {
+          if (i > from) sb.append(',')
+          sb.append(bytes(i).toInt)
+          i += 1
+        }
+        sb.append(")\n")
+        c += 1
       }
-      sb.append(")\n")
+      sb.append(s"  val memleakBpfO: Array[Byte] = {\n    val out = new Array[Byte](${bytes.length})\n    var off = 0\n")
+      c = 0
+      while (c < nChunks) {
+        sb.append(s"    val a$c = chunk$c(); System.arraycopy(a$c, 0, out, off, a$c.length); off += a$c.length\n")
+        c += 1
+      }
+      sb.append("    out\n  }\n")
       val genDir = (Compile / sourceManaged).value / "mikoto" / "detect"
       genDir.mkdirs()
       val f = genDir / "EmbeddedBpf.scala"
