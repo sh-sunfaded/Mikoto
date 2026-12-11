@@ -80,7 +80,9 @@ object EbpfMemleak extends Detector:
       val links = UprobeSymbols.flatMap { sym =>
         val prog = Libbpf.bpf_object__find_program_by_name(obj, toCString("on_" + sym))
         if prog == null then None
-        else attachUprobe(prog, libc, sym).map(l => (sym, l))
+        else
+          val l = attachUprobe(prog, libc, sym)
+          if l == null then None else Some((sym, l))
       }
       if links.isEmpty then Nil
       else
