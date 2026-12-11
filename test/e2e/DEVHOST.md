@@ -6,7 +6,7 @@
 
 ## 0. 前提ツール (nix shell で一時導入)
 
-    nix shell nixpkgs#jdk17 nixpkgs#sbt nixpkgs#clang nixpkgs#libbpf nixpkgs#bpftrace nixpkgs#elfutils nixpkgs#zlib nixpkgs#zstd nixpkgs#libgc
+    nix shell nixpkgs#jdk17 nixpkgs#sbt nixpkgs#clang nixpkgs#libbpf nixpkgs#bpftrace nixpkgs#elfutils nixpkgs#zlib nixpkgs#zstd nixpkgs#bdwgc
 
 boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
 さらに `nix shell` が設定する NIX_CFLAGS_COMPILE / NIX_LDFLAGS は unwrapped clang が読まないため、
