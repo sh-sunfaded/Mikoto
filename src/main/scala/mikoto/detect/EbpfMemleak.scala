@@ -21,27 +21,25 @@ object EbpfMemleak extends Detector:
 
   private def runBpftrace(pid: Int): List[Finding] =
     // TODO: libbpf 直叩き本実装 (現状は bpftrace 子プロセスフォールバックのみ)
-    if !hasBpftrace then Nil
-    else
-      libcPathOf(pid) match
-        case None => Nil
-        case Some(libc) =>
-          // 5秒で exit するので runCaptureStdout が戻る
-          val script =
-            "uprobe:" + libc + ":malloc { @[ustack] = count(); } " +
-            "interval:s:5 { exit(); }"
-          val (rc, out) = Posix.runCaptureStdout(Vector("bpftrace", "-f", "json", "-e", script))
-          if rc != 0 then Nil
-          else
-            parseJsonStacks(out).map { case (size, stack) =>
-              Finding(
-                detector = name, kind = "alloc-stack",
-                sizeBytes = size, stack = stack,
-                verdict = Verdict.DefinitelySuspect,
-                confidence = 0.95,
-                sampledAtEpochMs = System.currentTimeMillis()
-              )
-            }
+    (Posix.which("bpftrace"), Posix.which("timeout"), libcPathOf(pid)) match
+      case (Some(bp), Some(to), Some(libc)) =>
+        // ustack は深さ制限しないと map_update_elem で「Argument list too long」になる。
+        // interval で5秒後に exit するが、暴走対策に timeout 8 でも包む
+        val script =
+          "uprobe:" + libc + ":malloc { @[ustack(8)] = count(); } " +
+          "interval:s:5 { exit(); }"
+        val (rc, out) = Posix.runCaptureStdout(Vector(to, "8", bp, "-f", "json", "-e", script))
+        if rc != 0 then Nil
+        else
+          parseJsonStacks(out).map { case (size, stack) =>
+            Finding(
+              detector = name, kind = "alloc-stack",
+              sizeBytes = size, stack = stack,
+              verdict = Verdict.DefinitelySuspect,
+              confidence = 0.95,
+              sampledAtEpochMs = System.currentTimeMillis()
+            )
+      case _ => Nil
 
   /** /proc/<pid>/maps から libc のパスを解決する (NixOS は /nix/store 経由でパスが一定しないため)。 */
   private def libcPathOf(pid: Int): Option[String] =
