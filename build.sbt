@@ -53,9 +53,16 @@ lazy val root = (project in file("."))
     // (nix shell の unwrapped clang は NIX_CFLAGS_COMPILE/NIX_LDFLAGS を読まないので
     //  DEVHOST.md の手順で CPATH/LIBRARY_PATH に変換してからビルドすること)
     // libbpf 直叩き用: -lbpf -lelf -lz -lzstd
-    nativeConfig ~= { c =>
+    // sbt 2.x はタスク結果をディスクキャッシュするため、linkingOptions 追加前の古い
+    // nativeConfig がキャッシュから復元されることがある (その場合 -lbpf が link に乗らず
+    // undefined reference になる)。最も特定なスコープ (Compile / nativeLink / nativeConfig) にも
+    // 設定し、LIBRARY_PATH を -L オプションに翻訳して渡す (wrapped clang は NIX_LDFLAGS も
+    // 解釈するので DEVHOST.md 側でも NIX_LDFLAGS に -L を入れてある)
+    nativeConfig ~= { c => c.withGC(GC.boehm) },
+    Compile / nativeLink / nativeConfig ~= { c =>
+      val libDirs = sys.env.get("LIBRARY_PATH").toSeq.flatMap(_.split(":").toSeq).filter(_.nonEmpty).distinct
       c.withGC(GC.boehm)
-       .withLinkingOptions(Seq("-lgc", "-lbpf", "-lelf", "-lz", "-lzstd"))
+       .withLinkingOptions(c.linkingOptions ++ libDirs.map(d => s"-L$d") ++ Seq("-lgc", "-lbpf", "-lelf", "-lz", "-lzstd"))
     },
     // -Xfatal-warnings は deprecated alias なので -Werror を使う
     scalacOptions ++= Seq("-Werror", "-deprecation", "-feature", "-unchecked")
