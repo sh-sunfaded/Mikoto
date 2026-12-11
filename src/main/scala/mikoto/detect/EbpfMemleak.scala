@@ -33,27 +33,35 @@ object EbpfMemleak extends Detector:
   def run(env: Env, target: Target): List[Finding] =
     target match
       case Target.Pid(pid) =>
-        val lib = runLibbpf(pid, env)
-        if lib.nonEmpty then lib else runBpftrace(pid)
-      case Target.AllProcesses => Nil // TODO: 全プロセス版 (config pid=0 でも可)
+        val lib = runLibbpf(pid.toLong, libcPathOf(pid), Some(pid), env)
+        if lib.nonEmpty then lib else runBpftrace(Some(pid))
+      case Target.AllProcesses =>
+        // config pid=0 = 全プロセス (BPF 側 target_pid_ok が 0 をフィルタ無効と解釈する)。
+        // uprobe は libc ファイルに張るので対象プロセスの libc さえ分かればよい: 自プロセスの libc を使う。
+        // シンボル還元は /proc/*/maps 走査で caller を含むマッピングを探す方式に切り替える。
+        val libc = libcPathOfSelf
+        val lib = runLibbpf(0L, libc, None, env)
+        if lib.nonEmpty then lib else runBpftrace(None)
 
   // ---- libbpf 直叩き ----
 
-  private def runLibbpf(pid: Int, env: Env): List[Finding] =
+  /** @param configPid config map に書く pid (0 = 全プロセス)
+    * @param symPid シンボル還元に使う pid (Some) か、全プロセス走査 (None) */
+  private def runLibbpf(configPid: Long, libc: Option[String], symPid: Option[Int], env: Env): List[Finding] =
     val can = (env.capsEff.contains("CAP_BPF") || env.unprivilegedBpfDisabled == 0) && env.hasBtf
     if !can then Nil
     else
-      (libcPathOf(pid), exeInfoOf(pid)) match
-        case (Some(libc), exeInfo) => Zone.acquire { implicit z => libbpfSession(pid, libc, exeInfo) }
-        case _ => Nil
+      libc match
+        case Some(l) => Zone.acquire { implicit z => libbpfSession(configPid, l, symPid) }
+        case None => Nil
 
-  private def libbpfSession(pid: Int, libc: String, exeInfo: Option[(String, Long)]): List[Finding] = Zone.acquire { implicit z =>
+  private def libbpfSession(configPid: Long, libc: String, symPid: Option[Int]): List[Finding] = Zone.acquire { implicit z =>
     val obj = openEmbedded()
     if obj == null then Nil
     else
       try
         if Libbpf.bpf_object__load(obj) != 0 then Nil
-        else attachAndCollect(pid, libc, exeInfo, obj)
+        else attachAndCollect(configPid, libc, symPid, obj)
       finally
         Libbpf.bpf_object__close(obj)
   }
@@ -70,16 +78,16 @@ object EbpfMemleak extends Detector:
     else obj
   }
 
-  private def attachAndCollect(pid: Int, libc: String, exeInfo: Option[(String, Long)], obj: Ptr[Byte]): List[Finding] = Zone.acquire { implicit z =>
+  private def attachAndCollect(configPid: Long, libc: String, symPid: Option[Int], obj: Ptr[Byte]): List[Finding] = Zone.acquire { implicit z =>
     val configMap = Libbpf.bpf_object__find_map_by_name(obj, toCString("config"))
     val allocsMap = Libbpf.bpf_object__find_map_by_name(obj, toCString("allocs"))
     if configMap == null || allocsMap == null then Nil
     else
-      // config[0] = 対象 pid (BPF 側の pid フィルタで使う)
+      // config[0] = 対象 pid (0 = 全プロセス。BPF 側の pid フィルタで使う)
       val cfgKey = alloc[Int](1)
       cfgKey(0) = 0
       val cfgVal = alloc[Long](1)
-      cfgVal(0) = pid.toLong
+      cfgVal(0) = configPid
       Libbpf.bpf_map_update_elem(Libbpf.bpf_map__fd(configMap), cfgKey.asInstanceOf[Ptr[Byte]], cfgVal.asInstanceOf[Ptr[Byte]], 0.toULong)
       // 各シンボルの entry/uretprobe + free の uprobe を attach
       val progs = UprobeSymbols.flatMap(sym => Vector(("on_" + sym, sym, false), ("on_" + sym + "_ret", sym, true))) :+ (("on_free", "free", false))
@@ -92,10 +100,13 @@ object EbpfMemleak extends Detector:
       }
       if links.isEmpty then Nil
       else
+        val symbolize: Long => Vector[String] = symPid match
+          case Some(p) => callerPc => symbolizeStack(exeInfoOf(p), callerPc)
+          case None => symbolizeStackAny
         try
           Thread.sleep(ScanWindowMs)
           aggregate(readAllocs(Libbpf.bpf_map__fd(allocsMap))).map { case (callerPc, size, ptr) =>
-            Finding(name, "outstanding-alloc", size, symbolizeStack(exeInfo, callerPc) :+ ("ptr=0x" + ptr.toHexString), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis())
+            Finding(name, "outstanding-alloc", size, symbolize(callerPc) :+ ("ptr=0x" + ptr.toHexString), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis())
           }
         finally
           links.foreach { case (_, l) => Libbpf.bpf_link__destroy(l) }
@@ -164,25 +175,33 @@ object EbpfMemleak extends Detector:
 
   // ---- bpftrace フォールバック (outstanding方式) ----
 
-  private def runBpftrace(pid: Int): List[Finding] =
-    (Posix.which("bpftrace"), Posix.which("timeout"), libcPathOf(pid), exeInfoOf(pid)) match
-      case (Some(bp), Some(to), Some(libc), exeInfo) =>
+  private def runBpftrace(pidFilter: Option[Int]): List[Finding] =
+    // pidFilter = Some(pid) なら /pid == pid/ で絞る。None = 全プロセス (libc は自プロセスのものを使う)
+    val libcOpt = pidFilter match
+      case Some(p) => libcPathOf(p)
+      case None => libcPathOfSelf
+    (Posix.which("bpftrace"), Posix.which("timeout"), libcOpt) match
+      case (Some(bp), Some(to), Some(libc)) =>
         // 未開放追跡: entry で @s[tid]=size, @c[tid]=caller を保存し、uretprobe で返り値 ptr が非0なら
         // @a[ptr]=size, @ac[ptr]=caller に記録。free で delete。realloc は旧 ptr も delete。
-        // pid == <pid> で対象プロセスのみに絞る。interval で5秒後に exit、暴走対策に timeout 8 でも包む
+        // interval で5秒後に exit、暴走対策に timeout 8 でも包む
+        val pred = pidFilter.map(p => s"/pid == $p/").getOrElse("")
         def entry(sym: String, sizeExpr: String) =
-          s"uprobe:$libc:$sym /pid == $pid/ { @s[tid] = $sizeExpr; @c[tid] = *((int64 *)reg(\"sp\")); ${if (sym == "realloc") "@o[tid] = arg0;" else ""} }"
+          s"uprobe:$libc:$sym $pred{ @s[tid] = $sizeExpr; @c[tid] = *((int64 *)reg(\"sp\")); ${if (sym == "realloc") "@o[tid] = arg0;" else ""} }"
         def ret(sym: String) =
-          s"uretprobe:$libc:$sym /pid == $pid/ { if (retval != 0) { @a[retval] = @s[tid]; @ac[retval] = @c[tid]; ${if (sym == "realloc") "if (@o[tid] != 0) { delete(@a[@o[tid]]); delete(@ac[@o[tid]]); }" else ""}} delete(@s[tid]); delete(@c[tid]); ${if (sym == "realloc") "delete(@o[tid]);" else ""} }"
+          s"uretprobe:$libc:$sym $pred{ if (retval != 0) { @a[retval] = @s[tid]; @ac[retval] = @c[tid]; ${if (sym == "realloc") "if (@o[tid] != 0) { delete(@a[@o[tid]]); delete(@ac[@o[tid]]); }" else ""}} delete(@s[tid]); delete(@c[tid]); ${if (sym == "realloc") "delete(@o[tid]);" else ""} }"
         val script = (UprobeSymbols.map(s => entry(s, Map("malloc" -> "arg0", "calloc" -> "(arg0 * arg1)", "realloc" -> "arg1")(s)) + " " + ret(s)) :+
-          s"uprobe:$libc:free /pid == $pid/ { delete(@a[arg0]); delete(@ac[arg0]); }").mkString(" ") + " interval:s:5 { exit(); }"
+          s"uprobe:$libc:free $pred{ delete(@a[arg0]); delete(@ac[arg0]); }").mkString(" ") + " interval:s:5 { exit(); }"
         val (rc, out) = Posix.runCaptureStdout(Vector(to, "8", bp, "-e", script))
         if rc != 0 then Nil
         else
+          val symbolize: Long => Vector[String] = pidFilter match
+            case Some(p) => callerPc => symbolizeStack(exeInfoOf(p), callerPc)
+            case None => symbolizeStackAny
           aggregate(parseOutstanding(out)).map { case (callerPc, size, ptr) =>
             Finding(
               detector = name, kind = "outstanding-alloc",
-              sizeBytes = size, stack = symbolizeStack(exeInfo, callerPc) :+ ("ptr=0x" + ptr.toHexString),
+              sizeBytes = size, stack = symbolize(callerPc) :+ ("ptr=0x" + ptr.toHexString),
               verdict = Verdict.DefinitelySuspect,
               confidence = 0.95,
               sampledAtEpochMs = System.currentTimeMillis()
@@ -208,6 +227,49 @@ object EbpfMemleak extends Detector:
         val base = p.substring(p.lastIndexOf('/') + 1)
         base.startsWith("libc.so") || base.startsWith("libc-") || base.startsWith("libc.musl")
       })
+
+  /** 自プロセスの libc パス (/proc/self/maps)。全プロセススキャンで uprobe 先を決めるのに使う。 */
+  private def libcPathOfSelf: Option[String] = libcPathOfSelfImpl
+  private def libcPathOfSelfImpl: Option[String] =
+    Posix.readAllLoop("/proc/self/maps")
+      .flatMap(_.linesIterator.map(_.trim.split("\\s+").last).find { p =>
+        val base = p.substring(p.lastIndexOf('/') + 1)
+        base.startsWith("libc.so") || base.startsWith("libc-") || base.startsWith("libc.musl")
+      })
+
+  /** /proc の数字ディレクトリ = 生存 pid 一覧。 */
+  private def listPids(): Vector[Int] =
+    val (rc, out) = Posix.runCaptureStdout(Vector("ls", "/proc"))
+    if rc != 0 then Vector.empty
+    else out.linesIterator.filter(_.nonEmpty).filter(_.forall(_.isDigit)).map(_.toInt).toVector
+
+  /** addr を含むファイル付きマッピングを pid の maps から探し (path, vaddr) を返す。vaddr = addr - start + offset。 */
+  private def findMapping(pid: Int, addr: Long): Option[(String, Long)] =
+    Posix.readAllLoop("/proc/" + pid + "/maps").flatMap { s =>
+      s.linesIterator.map(_.trim).filter(_.contains("/")).map { l =>
+        val f = l.split("\\s+")
+        (java.lang.Long.parseUnsignedLong(f(0).split("-")(0), 16),
+         java.lang.Long.parseUnsignedLong(f(0).split("-")(1), 16),
+         java.lang.Long.parseUnsignedLong(f(2), 16),
+         f.drop(5).mkString(" "))
+      }.find { case (st, en, _, _) => st <= addr && addr < en }
+        .map { case (st, _, off, path) => (path, addr - st + off) }
+    }
+
+  /** 全プロセスモードのシンボル還元: callerPc を含むマッピングを /proc/*/maps から探して addr2line にかける。 */
+  private def symbolizeStackAny(callerPc: Long): Vector[String] =
+    val hit = listPids().iterator
+      .map(p => (p, findMapping(p, callerPc - 1L)))
+      .collectFirst { case (p, Some(m)) => (p, m) }
+    hit match
+      case Some((pid, (path, vaddr))) =>
+        symbolize(path, vaddr) match
+          case Some((func, fileLine)) =>
+            Vector(fileLine + " (" + func + ")", s"pid=$pid at $path+0x${vaddr.toHexString} caller=0x${callerPc.toHexString}")
+          case None =>
+            Vector(s"$path+0x${vaddr.toHexString} (unsymbolized, pid=$pid)", "caller=0x" + callerPc.toHexString)
+      case None =>
+        Vector("caller=0x" + callerPc.toHexString + " (no mapping found)")
 
   /** /proc/<pid>/maps で最初のファイル付き行 (offset 0) = PIE の exe ベース。パスとベースを返す。 */
   private def exeInfoOf(pid: Int): Option[(String, Long)] =
