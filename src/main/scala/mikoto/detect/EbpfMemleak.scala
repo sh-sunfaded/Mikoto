@@ -184,10 +184,16 @@ object EbpfMemleak extends Detector:
           }.sortBy(f => -f.sizeBytes)
       case _ => Nil
 
-  /** /proc/<pid>/maps から libc のパスを解決する (NixOS は /nix/store 経由でパスが一定しないため)。 */
+  /** /proc/<pid>/maps から libc のパスを解決する (NixOS は /nix/store 経由でパスが一定しないため)。
+    * 【罠】パス文字列の contains("libc") だと nix store のディレクトリ名 "...-glibc-2.44-57/lib/libpthread.so.0"
+    * にもマッチして libpthread を誤って libc と誤認する (実機 pid 1948 で 2026-12-12 に発覚)。
+    * そのため「ファイル名 (最後の / 以降) が libc で始まる」ことだけを条件にする。 */
   private def libcPathOf(pid: Int): Option[String] =
     Posix.readAllLoop("/proc/" + pid + "/maps")
-      .flatMap(_.linesIterator.map(_.trim.split("\\s+").last).find(p => p.contains("libc")))
+      .flatMap(_.linesIterator.map(_.trim.split("\\s+").last).find { p =>
+        val base = p.substring(p.lastIndexOf('/') + 1)
+        base.startsWith("libc.so") || base.startsWith("libc-") || base.startsWith("libc.musl")
+      })
 
   /** /proc/<pid>/maps で最初のファイル付き行 (offset 0) = PIE の exe ベース。パスとベースを返す。 */
   private def exeInfoOf(pid: Int): Option[(String, Long)] =
