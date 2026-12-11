@@ -9,13 +9,18 @@
     nix shell nixpkgs#jdk17 nixpkgs#sbt nixpkgs#clang nixpkgs#libbpf nixpkgs#bpftrace nixpkgs#elfutils nixpkgs#zlib nixpkgs#zstd nixpkgs#boehmgc
 
 boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
-さらに `nix shell` が設定する NIX_CFLAGS_COMPILE / NIX_LDFLAGS は unwrapped clang が読まないため、
-CPATH / LIBRARY_PATH に変換しておく (これを忘れると 'gc/gc.h' not found や -lbpf not found になる):
+`nix shell` は NIX_CFLAGS_COMPILE / NIX_LDFLAGS を設定しないことがあり、unwrapped clang はそれらを読まない。
+確実にするため store パスを `nix build --print-out-paths` で直接取り、CPATH / LIBRARY_PATH に入れる
+(これを忘れると 'gc/gc.h' not found や -lbpf not found になる):
 
-    # NIX_CFLAGS_COMPILE の -isystem <path> 群を CPATH に変換
-    export CPATH="$(printf '%s\n' $NIX_CFLAGS_COMPILE | awk '$1=="-isystem"{getline; printf "%s:", $1}')${CPATH:-}"
-    # NIX_LDFLAGS の -L <path> 群を LIBRARY_PATH に変換
-    export LIBRARY_PATH="$(printf '%s\n' $NIX_LDFLAGS | awk '$1=="-L"{getline; printf "%s:", $1}')${LIBRARY_PATH:-}"
+    # ヘッダ: boehmgc の dev output (gc/gc.h を含む)
+    GC_DEV=$(nix build 'nixpkgs#boehmgc^dev' --no-link --print-out-paths)
+    export CPATH="$GC_DEV/include${CPATH:+:$CPATH}"
+    # ライブラリ: リンク対象すべての out output の lib
+    for p in boehmgc libbpf elfutils zlib zstd; do
+      out=$(nix build "nixpkgs#$p^out" --no-link --print-out-paths)
+      export LIBRARY_PATH="$out/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+    done
 
 ## 1. mikoto のビルド
 
