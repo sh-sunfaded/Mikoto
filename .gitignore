@@ -1,0 +1,7 @@
+target/
+.bsp/
+.metals/
+.project/
+*.class
+*.out
+.DS_Store
