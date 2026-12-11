@@ -20,7 +20,8 @@ type UprobeOpts = CStruct7[CSize, CString, CUnsignedLongLong, CChar, CChar, CCha
   def bpf_object__find_map_by_name(obj: Ptr[Byte], name: CString): Ptr[Byte] = extern
   def bpf_map__fd(map: Ptr[Byte]): CInt = extern
   def bpf_program__attach_uprobe_opts(prog: Ptr[Byte], retprobe: CInt, binaryPath: CString, funcOffset: CUnsignedLongLong, opts: Ptr[UprobeOpts]): Ptr[Byte] = extern
-  def bpf_program__attach_uprobe(prog: Ptr[Byte], retprobe: CInt, fetchReturn: CInt, binaryPath: CString, funcOffset: CUnsignedLongLong): Ptr[Byte] = extern
+  // 第3引数は pid (pid_t): -1 で全プロセス対象 (uprobe はバイナリ単位なので通常 -1。対象絞り込みは BPF 側の config map で行う)
+  def bpf_program__attach_uprobe(prog: Ptr[Byte], retprobe: CInt, pid: CInt, binaryPath: CString, funcOffset: CUnsignedLongLong): Ptr[Byte] = extern
   def bpf_link__destroy(link: Ptr[Byte]): CInt = extern
   def bpf_object__close(obj: Ptr[Byte]): Unit = extern
   def bpf_map_update_elem(fd: CInt, key: Ptr[Byte], value: Ptr[Byte], flags: CUnsignedLongLong): CInt = extern
