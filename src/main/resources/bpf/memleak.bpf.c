@@ -31,8 +31,8 @@ struct pt_regs {
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 static long (*bpf_map_update_elem)(void *map, const void *key, const void *value, __u64 flags) = (void *)2;
 static __u64 (*bpf_get_current_pid_tgid)(void) = (void *)14;
-static long (*bpf_probe_read_user)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)109;
-static long (*bpf_probe_read)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)4; /* x86-64 はアドレス空間重複のため user メモリも読める */
+/* 注意: helper番号は uapi の enum bpf_func_id に従う。109 は bpf_send_signal なので間違えないこと。probe_read_user は 112 */
+static long (*bpf_probe_read_user)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)112;
 
 /* config[0] = 対象 pid (ユーザランドからロード後に書き込む) */
 struct {
@@ -67,7 +67,6 @@ int on_malloc(struct pt_regs *ctx) {
     __u64 retaddr = 0;
     __u64 sp = PT_REGS_SP(ctx);
     long rc = bpf_probe_read_user(&retaddr, sizeof(retaddr), (void *)sp); /* [sp] = リターンアドレス */
-    if (rc != 0) rc = bpf_probe_read(&retaddr, sizeof(retaddr), (void *)sp); /* 旧 helper は x86-64 で user 読める */
     __u32 k0 = 0, k1 = 1;
     __u64 *d0 = bpf_map_lookup_elem(&dbg, &k0);
     if (d0) *d0 = sp;
@@ -80,4 +79,4 @@ int on_malloc(struct pt_regs *ctx) {
     return 0;
 }
 
-char LICENSE[] SEC("license") = "BSD-2-Clause"; /* libbpf と同じ BSD-2-Clause */
+char LICENSE[] SEC("license") = "GPL"; /* probe_read_user は GPL-only helper のため */
