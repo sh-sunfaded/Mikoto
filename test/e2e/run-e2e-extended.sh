@@ -21,6 +21,9 @@ FIX="$ROOT/test/fixtures"
 WORK=/tmp/mikoto-ext
 mkdir -p "$WORK"
 
+# sudo 認証を最初に一度だけ通しておく (初回パスワード確認で後続の sudo が詰まらないように)
+sudo -v
+
 PASS=0
 FAIL=0
 ok() { PASS=$((PASS + 1)); echo "PASS: $1"; }
@@ -31,10 +34,17 @@ clang -O0 -g -o "$WORK/clean"        "$FIX/clean.c"
 clang -O0 -g -o "$WORK/leaky_calloc" "$FIX/leaky_calloc.c"
 clang -O0 -g -o "$WORK/leaky_fast"   "$FIX/leaky_fast.c"
 
-start_bg() { # start_bg <binary> -> 最新 pid を返す
+start_bg() { # start_bg <binary> -> 最新 pid を返す (見つかるまで最大10秒待つ)
     sudo unshare --fork --pid --mount-proc "$1" >/dev/null 2>&1 &
-    sleep 2
-    pgrep -n -x "$(basename "$1")"
+    local name pid="" tries=0
+    name="$(basename "$1")"
+    while [ $tries -lt 10 ]; do
+        sleep 1
+        pid="$(pgrep -n -x "$name" || true)"
+        [ -n "$pid" ] && break
+        tries=$((tries + 1))
+    done
+    echo "$pid"
 }
 
 stop_all() {
@@ -54,36 +64,45 @@ size_bytes_of() { # size_bytes_of <scan-output> : 最初の sizeBytes を抽出
 
 echo "== case A: malloc leaker (libbpf 直叩き確認) =="
 PA=$(start_bg "$WORK/leaky")
+if [ -z "$PA" ]; then
+    ng "A0 leaky の pid を取得できず"
+else
 OUTA=$(scan_pid "$PA"); RCA=$?
 printf '%s\n' "$OUTA" | tail -20
-[ "$RCA" -eq 1 ] && ok "A1 scan exit=1" || ng "A1 scan exit=$RCA (期待 1)"
+{ [ "$RCA" -eq 1 ] && printf '%s' "$OUTA" | grep -q '"verdict"'; } && ok "A1 scan exit=1 かつレポート出力あり" || ng "A1 scan exit=$RCA (期待 1、かつクラッシュでないこと)"
 printf '%s' "$OUTA" | grep -q 'leaky\.c:' && ok "A2 stack に leaky.c 含む" || ng "A2 stack に leaky.c 無し"
 if printf '%s' "$OUTA" | grep -q 'Attached 2 probes'; then
     ng "A3 bpftrace フォールバックに落ちている (libbpf 直叩きでない)"
 else
     ok "A3 libbpf 直叩きで動作 (bpftrace フォールバック無し)"
 fi
+fi
 stop_all
 
 echo "== case B: clean process =="
 PB=$(start_bg "$WORK/clean")
+if [ -z "$PB" ]; then ng "B0 clean の pid を取得できず"; else
 OUTB=$(scan_pid "$PB"); RCB=$?
 printf '%s\n' "$OUTB" | tail -5
 [ "$RCB" -eq 0 ] && ok "B1 scan exit=0" || ng "B1 scan exit=$RCB (期待 0)"
 printf '%s' "$OUTB" | grep -q '"verdict": "Clean"' && ok "B2 verdict=Clean" || ng "B2 verdict が Clean でない"
+fi
 stop_all
 
 echo "== case C: calloc leaker =="
 PC=$(start_bg "$WORK/leaky_calloc")
+if [ -z "$PC" ]; then ng "C0 leaky_calloc の pid を取得できず"; else
 OUTC=$(scan_pid "$PC"); RCC=$?
 printf '%s\n' "$OUTC" | tail -20
 [ "$RCC" -eq 1 ] && ok "C1 scan exit=1" || ng "C1 scan exit=$RCC (期待 1)"
 printf '%s' "$OUTC" | grep -q 'leaky_calloc\.c:' && ok "C2 stack に leaky_calloc.c 含む" || ng "C2 stack に leaky_calloc.c 無し"
+fi
 stop_all
 
 echo "== case D: pid filter (slow 1MiB/s + fast 2MiB/s 同時起動) =="
 PS=$(start_bg "$WORK/leaky")
 PF=$(start_bg "$WORK/leaky_fast")
+if [ -z "$PS" ] || [ -z "$PF" ]; then ng "D0 leaky/leaky_fast の pid を取得できず (slow=${PS:-none} fast=${PF:-none})"; else
 sleep 2
 OUTD=$(scan_pid "$PS"); RCD=$?
 printf '%s\n' "$OUTD" | tail -8
@@ -94,6 +113,7 @@ if [ -n "$SB" ] && [ "$SB" -gt 3000000 ] && [ "$SB" -lt 8000000 ]; then
     ok "D2 sizeBytes=$SB は slow 側のみ (pid フィルタ OK)"
 else
     ng "D2 sizeBytes=${SB:-none} が 3MiB〜8MiB の範囲外 (pid フィルタ漏れの疑い)"
+fi
 fi
 stop_all
 
