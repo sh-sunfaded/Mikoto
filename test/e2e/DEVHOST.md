@@ -25,13 +25,17 @@ boehm GC はシステムの libgc (bdwgc) を要求する (gc/gc.h と -lgc)。
     for p in boehmgc libbpf elfutils zlib zstd; do
       out=$(nix build "nixpkgs#$p^out" --no-link --print-out-paths)
       export LIBRARY_PATH="$out/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+      export NIX_LDFLAGS="-L$out/lib${NIX_LDFLAGS:+ $NIX_LDFLAGS}"   # wrapped clang は NIX_LDFLAGS を link に足す
       dev=$(nix build "nixpkgs#$p^dev" --no-link --print-out-paths 2>/dev/null || true)
-      if [ -n "$dev" ] && [ -d "$dev/lib" ]; then export LIBRARY_PATH="$dev/lib:$LIBRARY_PATH"; fi
+      if [ -n "$dev" ] && [ -d "$dev/lib" ]; then export LIBRARY_PATH="$dev/lib:$LIBRARY_PATH"; export NIX_LDFLAGS="-L$dev/lib${NIX_LDFLAGS:+ $NIX_LDFLAGS}"; fi
     done
 
 ## 1. mikoto のビルド
 
     cd /path/to/Mikoto
+    rm -rf target           # 【重要】sbt 2.x はタスク結果をディスクキャッシュする。linkingOptions 追加前の
+                            # 古い nativeConfig がキャッシュから復元されると -lbpf が link に乗らず
+                            # undefined reference になるので、nativeConfig 変更後は必ず target を消す
     sbt shutdown || true    # 【重要】sbt 2.x はバックグラウンドサーバを使い回す。
                             # 古いサーバは起動時の環境変数 (CPATH/LIBRARY_PATH) を引きずるので
                             # 必ず shutdown してから起動し直す (でないと gc/gc.h not found が消えない)
