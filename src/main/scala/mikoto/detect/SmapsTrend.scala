@@ -3,14 +3,15 @@ package mikoto.detect
 import mikoto.posix.Posix
 import mikoto.probe.Env
 
-/** smaps_rollup を定期サンプリングし RssAnon の傾きを見る Detector。
-  * 単発 scan では傾きは出せないので、trend サブコマンドからのみ有効。 */
+/** smaps_rollup を定期サンプリングし 匿名RSS の傾きを見る Detector。
+  * 単発 scan では傾きは出せないので、trend サブコマンドからのみ有効。
+  * 注意: smaps_rollup のフィールド名は "Anonymous:" (per-VMA smaps の "RssAnon:" ではない)。値は kB 単位。 */
 object SmapsTrend extends Detector:
   def name = "smaps-trend"
 
   def available(env: Env) = true // /proc はいつでもある
 
-  /** (時刻ms, RssAnonバイト) の列を受け取り、総増分/残差/churn を返す。 */
+  /** (時刻ms, 匿名RSSバイト) の列を受け取り、総増分/残差/churn を返す。 */
   def analyze(samples: Vector[(Long, Long)]): Option[Finding] =
     if samples.size < 2 then None
     else
@@ -29,16 +30,22 @@ object SmapsTrend extends Detector:
       Some(Finding(
         detector = name, kind = "trend",
         sizeBytes = residual.toLong,
-        stack = Vector("RssAnon slope=" + slope + " B/ms"),
+        stack = Vector("AnonRSS slope=" + slope + " B/ms"),
         verdict = verdict, confidence = math.min(1.0, slope / 4096.0),
         sampledAtEpochMs = t0
       ))
 
   def run(env: Env, target: Target): List[Finding] = Nil // trend コマンド側で analyze を呼ぶ
 
+  /** 匿名RSS (バイト)。smaps_rollup の "Anonymous:" (kB) を優先し、無ければ smaps の RssAnon を合算。 */
   def readRssAnon(pid: Int): Option[Long] =
-    Posix.readAllLoop("/proc/" + pid + "/smaps_rollup")
-      .flatMap(_.linesIterator.find(_.startsWith("RssAnon")).map(_.split("\\s+")(1).toLong))
+    val rollup = Posix.readAllLoop("/proc/" + pid + "/smaps_rollup")
+      .flatMap(_.linesIterator.find(_.startsWith("Anonymous")))
+      .map(_.split("\\s+")(1).toLong * 1024L)
+    rollup.orElse {
+      Posix.readAllLoop("/proc/" + pid + "/smaps")
+        .map(_.linesIterator.filter(_.startsWith("RssAnon:")).map(_.split("\\s+")(1).toLong * 1024L).sum)
+    }
 
   def readPsiMemory(): Option[String] =
     Posix.readAllLoop("/proc/pressure/memory")
