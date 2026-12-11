@@ -142,3 +142,9 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 4. ライセンス NOTICE 同梱の最終確認
 5. trend サンプルの judge への受け渡し (Finding埋め込み vs 別チャネル)
 6. CLIコマンド名の最終形 (`mikoto` で確定か)
+
+## 11. 実装状況 (2026-12-11)
+
+- e2e 検収合格 (trend/scan ともに DefinitelySuspect + exit 1、stack に leaky.c の malloc 行)
+- libbpf 直叩き本実装完了: memleak.bpf.c をビルド時に clang -target bpf で .o 化し単一バイナリへ埋め込み (build.sbt の compileBpfObj)、uprobe は caller-PC ごとの sum 集計 + config map の pid フィルタ。bpftrace はフォールバック
+- 残: kmemleak は debugfs 未マウント環境では不検出のまま
