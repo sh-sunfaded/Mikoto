@@ -28,7 +28,7 @@ object Posix:
   private val F_OK = 0
 
   /** /proc・/sysなど「readがEOFで0を返す」系をreadループで読む。 */
-  def readAllLoop(path: String): Option[String] = zone { implicit z =>
+  def readAllLoop(path: String): Option[String] = Zone { implicit z =>
     val fd = C.open(toCString(path), O_RDONLY, 0)
     if fd < 0 then None
     else
@@ -49,16 +49,16 @@ object Posix:
         C.close(fd)
   }
 
-  def fileExists(path: String): Boolean = zone { implicit z =>
+  def fileExists(path: String): Boolean = Zone { implicit z =>
     C.access(toCString(path), F_OK) == 0
   }
 
-  def openForWrite(path: String): Option[Int] = zone { implicit z =>
+  def openForWrite(path: String): Option[Int] = Zone { implicit z =>
     val fd = C.open(toCString(path), O_WRONLY, 0)
     if fd < 0 then None else Some(fd)
   }
 
-  def writeAll(fd: Int, s: String): Unit = zone { implicit z =>
+  def writeAll(fd: Int, s: String): Unit = Zone { implicit z =>
     val bytes = s.getBytes("UTF-8")
     val buf = alloc[Byte](bytes.length)
     var i = 0
@@ -81,7 +81,7 @@ object Posix:
       case None => Vector.empty
 
   /** 子プロセスをposix_spawnで起動し stdout を全部取って返す。stderrは捨てる。 */
-  def runCaptureStdout(argv: Vector[String], envExtra: Map[String, String] = Map.empty): (Int, String) = zone { implicit z =>
+  def runCaptureStdout(argv: Vector[String], envExtra: Map[String, String] = Map.empty): (Int, String) = Zone { implicit z =>
     require(argv.nonEmpty)
     val argvArr = alloc[CString](argv.size + 1)
     var i = 0
