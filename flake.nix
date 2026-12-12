@@ -83,6 +83,10 @@
           pname = "mikoto";
           version = "0.1.0";
           src = ./.;
+          # 【罠】nixpkgs stdenv の hardening 既定値 (-fzero-call-used-regs=used-gpr 等) は
+          # clang -target bpf では unsupported option で error になる (2026-12-12 実機発覚)。
+          # BPF obj は wrapped clang で十分なので hardening を全無効化する
+          hardeningDisable = [ "all" ];
           nativeBuildInputs = [
             pkgs.sbt
             pkgs.jdk17
