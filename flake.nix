@@ -74,8 +74,8 @@
         dontInstall = true;
         outputHashMode = "recursive";
         outputHashAlgo = "sha256";
-        # 初回は fake。nix build の hash mismatch エラーに出る実ハッシュをここへ転記する
-        outputHash = pkgs.lib.fakeSha256;
+        # 2026-12-12 実測ハッシュ (正規化後に2回一致を確認済み: TiiM2Xud1y/…)
+        outputHash = "sha256-TiiM2Xud1y/1Ya6mtX/9itWMUvDwpmAaAx9PIz2VgCU=";
       };
 
       mikoto = pkgs.stdenv.mkDerivation (
