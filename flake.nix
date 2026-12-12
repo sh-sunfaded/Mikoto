@@ -104,12 +104,15 @@
             # FOD で集めた依存キャッシュを書き込み可能な HOME 配下へコピーして使う
             # (nix store は読み取り専用なので sbt/coursier の書き込みに耐えられない)
             export COURSIER_CACHE=$HOME/coursier
-            cp -r ${sbtDeps}/coursier $HOME/coursier
-            chmod -R u+w $HOME/coursier
-            cp -r ${sbtDeps}/sbt-boot $HOME/sbt-boot
-            cp -r ${sbtDeps}/sbt-global $HOME/sbt-global
-            cp -r ${sbtDeps}/ivy $HOME/ivy
-            chmod -R u+w $HOME/sbt-boot $HOME/sbt-global $HOME/ivy
+            # 【罠】sbt 2.x はデフォルトで coursier を使うため ivy home には何も入らずディレクトリ自体が
+            # 無いことがある («cp: cannot stat .../ivy»)。各ディレクトリを存在チェック付きでコピーする
+            # (FOD 側を mkdir すると確定済みの outputHash が変わるので本番側でガードする)
+            for d in coursier sbt-boot sbt-global ivy; do
+              if [ -d "${sbtDeps}/$d" ]; then
+                cp -r "${sbtDeps}/$d" "$HOME/$d"
+                chmod -R u+w "$HOME/$d"
+              fi
+            done
             sbt -batch \
               -Dsbt.boot.directory=$HOME/sbt-boot \
               -Dsbt.global.base=$HOME/sbt-global \

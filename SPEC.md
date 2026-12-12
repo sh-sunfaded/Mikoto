@@ -177,4 +177,5 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: nix FOD の罠2 — FOD は出力が再現可能でなければならないが、sbt 2.x が書く server socket / *.lock / *.log は実行ごとに内容が変わり hash mismatch の got が毎回変わる。buildPhase 後にそれらを削除して正規化する (rm -rf $out/sbt-global/server + find -name '*.lock' 等を delete)
 - 2026-12-12: nix FOD の罠3 — sbt 2.x のプロセスキャッシュ `sbt-global/cache/v2/proc/*.json` も実行ごとに変わる (ファイルハッシュdiffで特定)。rm -rf $out/sbt-global/cache で正規化
 - 2026-12-12: sbtDeps の実ハッシュ確定: 正規化後に got が2回一致した `sha256-TiiM2Xud1y/1Ya6mtX/9itWMUvDwpmAaAx9PIz2VgCU=` を outputHash に設定済み (flake.nix)
+- 2026-12-12: nix 本番ビルドの罠 — sbt 2.x はデフォルト coursier のため FOD 出力に ivy ディレクトリが存在せず `cp -r ${sbtDeps}/ivy` が失敗する。本番 buildPhase のコピーを存在チェック付きループに変更 (FOD 側を触るとハッシュが変わるので本番側でガード)
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま
