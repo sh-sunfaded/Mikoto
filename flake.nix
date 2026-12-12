@@ -47,6 +47,10 @@
           export HOME=$TMPDIR
           mkdir -p $out
           export COURSIER_CACHE=$out/coursier
+          # 【罠】sbt 2.x は server socket を global base 配下に作るが、nix store のパスは
+          # AF_UNIX の 108B 制限を超えて "socket file absolute path too long" で死ぬ。
+          # 短いパスへ逃がす (2026-12-12 実機発覚)
+          export SBT_GLOBAL_SERVER_DIR=$TMPDIR/sbtsrv
           sbt -batch \
             -Dsbt.boot.directory=$out/sbt-boot \
             -Dsbt.global.base=$out/sbt-global \
@@ -82,6 +86,8 @@
           buildPhase = ''
             runHook preBuild
             export HOME=$TMPDIR
+            # 【罠】sbt 2.x server socket のパス長制限 (上の FOD と同じ)
+            export SBT_GLOBAL_SERVER_DIR=$TMPDIR/sbtsrv
             # FOD で集めた依存キャッシュを書き込み可能な HOME 配下へコピーして使う
             # (nix store は読み取り専用なので sbt/coursier の書き込みに耐えられない)
             export COURSIER_CACHE=$HOME/coursier

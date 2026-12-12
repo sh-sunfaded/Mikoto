@@ -173,4 +173,5 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: 複数候補方式でも G2 が解決しないことが判明 (別の非PIEプロセスでも 0x4011eb に有効シンボルがあり得る)。正攻法として BPF 側の alloc_info に pidtgid を追加し、ユーザランドはその pid に対して symbolizeStackPid で還元する方式へ変更 (bpftrace フォールバックも @ap[ptr]=pid を追加)。全プロセススキャンでも還元元プロセスが一意に定まる
 - 2026-12-12: **upickle (%%%) 撤回** — nix sbt でも Fedora の coursier 版 sbt 2.1.2 でも `value %%% is not a member of String` でビルド不可が確定したため、3257cd4 を撤回し Report.scala は v0.1.0 の自前ミニ JSON 出力に戻した。%%% は sbt-scala-native の autoImport 由来のはずだが sbt 2.1.2 環境では解決されない
 - 2026-12-12: **nix パッケージ実装** (195b202): flake.nix に packages.mikoto (FOD で sbt 依存をオフライン化 + autoPatchelfHook)。初回は sbtDeps.outputHash が fakeSha256 なので hash mismatch の実ハッシュを転記して再ビルド
+- 2026-12-12: nix FOD の罠 — sbt 2.x は server socket を global base 配下に作るが nix store パスだと AF_UNIX 108B 制限で「socket file absolute path too long」になる。SBT_GLOBAL_SERVER_DIR を $TMPDIR の短いパスに向けて回避 (FOD と本番の両 buildPhase)
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま
