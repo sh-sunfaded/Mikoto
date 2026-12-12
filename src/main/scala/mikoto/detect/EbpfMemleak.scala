@@ -279,25 +279,33 @@ object EbpfMemleak extends Detector:
             i += 1
           vaddr0
 
-  /** 全プロセスモードのシンボル還元: callerPc を含むマッピングを全 pid の maps から探して addr2line にかける。 */
+  /** 全プロセスモードのシンボル還元: callerPc を含むマッピングを全 pid の maps から探して addr2line にかける。
+    * 【罠】非PIE の低アドレス (0x4011ec 等) は leaky 以外の非PIE プロセスのマッピングにもマッチするため
+    * 「最初に見つかった pid」を無条件採用すると別プロセスを還元して ??:0 になる (Fedora 実機 G2 FAIL、2026-12-12)。
+    * そのため全候補を試し、addr2line が有効 (?? でない) を返した最初の pid を採用する。 */
   private def symbolizeStackAny(callerPc: Long): Vector[String] =
-    val hit = listPids().iterator
-      .map(p => (p, findMapping(p, callerPc - 1L)))
-      .collectFirst { case (p, Some(m)) => (p, m) }
-    hit match
-      case Some((pid, (path, start, off))) =>
+    val cands = listPids().iterator
+      .flatMap(p => findMapping(p, callerPc - 1L).map(m => (p, m)))
+      .map { case (pid, (path, start, off)) =>
         // exe が削除/上書きされていると maps の "(deleted)" パスでは addr2line が読めないため
         // /proc/<pid>/exe を優先して使う (dangling symlink だがカーネルが開いてくれる)
         val symPath = if Posix.fileExists("/proc/" + pid + "/exe") then "/proc/" + pid + "/exe" else path
         // vaddr = vaddr0 + offset + (caller-1 - start)。vaddr0 は exe の ELF phdr から読む (PIE=0, 非PIE=0x400000)
         val vaddr = elfBaseVaddr(symPath) + off + (callerPc - 1L - start)
+        (pid, symPath, vaddr)
+      }
+      .toVector
+    cands.collectFirst {
+      case (pid, symPath, vaddr) =>
         symbolize(symPath, vaddr) match
-          case Some((func, fileLine)) =>
-            Vector(fileLine + " (" + func + ")", s"pid=$pid at $symPath+0x${vaddr.toHexString} caller=0x${callerPc.toHexString}")
-          case None =>
-            Vector(s"$symPath+0x${vaddr.toHexString} (unsymbolized, pid=$pid)", "caller=0x" + callerPc.toHexString)
-      case None =>
-        Vector("caller=0x" + callerPc.toHexString + " (no mapping found)")
+          case Some((func, fileLine)) if fileLine != "??:0" && func != "??" =>
+            Some(Vector(fileLine + " (" + func + ")", s"pid=$pid at $symPath+0x${vaddr.toHexString} caller=0x${callerPc.toHexString}"))
+          case _ => None
+    }.flatten.getOrElse {
+      cands.headOption.map { case (pid, symPath, vaddr) =>
+        Vector(s"$symPath+0x${vaddr.toHexString} (unsymbolized, pid=$pid)", "caller=0x" + callerPc.toHexString)
+      }.getOrElse(Vector("caller=0x" + callerPc.toHexString + " (no mapping found)"))
+    }
 
   /** /proc/<pid>/maps で最初のファイル付き行 (offset 0) のパス = exe パスを返す。 */
   private def exePathOf(pid: Int): Option[String] =

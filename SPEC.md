@@ -116,6 +116,7 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - pid フィルタ: config map の pid (0 = 全プロセス)。uprobe attach は pid=-1 (全プロセス) 固定で、BPF 側で絞る
 - シンボル還元: pid 指定時も全プロセス時も、caller を含むマッピング (path, start, offset) を探して **vaddr = vaddr0 + offset + (caller-1 - start)** を addr2line へ (exe のマッピングなら `/proc/<pid>/exe` を優先)、(deleted) 対策。vaddr0 は対象 ELF の先頭 PT_LOAD (p_offset==0) の p_vaddr を phdr から自前で読む (elfBaseVaddr、Posix.readAllBytesLoop でバイナリ read)
 - 【罠】シンボル還元で「maps の offset 0 行の start = PIE の exe ベース」とみなすと非PIE では崩壊する。非PIE バイナリ (Fedora 45 の clang デフォルト等) では vaddr0 = 0x400000 であり、vaddr0 無しの vaddr = caller-start+offset-1 だけでは 0x400000 ずれて addr2line が ??:0 を返す。Fedora 45 実機検証 (2026-12-12) で e2b6b57 の offset 方式でも非PIE が仍然 ??:0 なことを確認し、vaddr0 を ELF phdr から読む方式へ再修正。PIE (vaddr0=0) では従来計算と一致するため回帰なし
+- 【罠】全プロセスモード (symbolizeStackAny) で「caller を含むマッピングが最初に見つかった pid」を採用すると、非PIE の低アドレス (0x4011ec 等) は leaky 以外の非PIE プロセスにもマッチし、別プロセスを還元して ??:0 になる (Fedora 実機 e2e G2 FAIL、2026-12-12)。対策: 全候補 pid を試し、addr2line が有効 (?? でない) を返した最初の pid を採用する
 - libc パス解決: maps の「ファイル名が libc で始まる行」だけを採用 (nix store のディレクトリ名 `glibc-2.44-57` に釣られて libpthread を誤認する罠あり、2026-12-12 修正)
 
 ## 6. 権限設計
@@ -168,4 +169,5 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: **Fedora 45 実機検証** で非PIE起因のシンボル還元失敗を発見 (e2e PASS=12 FAIL=3、すべて ??:0)。e2b6b57 で offset 織り込み方式にしたが非PIE では仍然 ??:0 (vaddr0 欠落)。最終修正: vaddr = vaddr0 + offset + (caller-1-start)、vaddr0 は exe の ELF phdr 先頭 PT_LOAD の p_vaddr から読む (elfBaseVaddr)。Fedora では trend/scan ともに検出自体は正常 (DefinitelySuspect、sizeBytes=5242880)
 - 2026-12-12: **Fedora でのビルド罠**: dnf に java/sbt パッケージ無し (トランザクションごと中止される)。coursier は `.gz` 付き URL (cs-x86_64-pc-linux-static.gz) が正解で、cs setup --yes で JVM+sbt が入る。sbt 2.1.2 + `%%%` の upickle 依存 (3257cd4) は coursier 版 sbt で `value %%% is not a member of String` エラー → v0.1.0 タグ (7ea125c) + fix の cherry-pick で回避。git identity 未設定だと cherry-pick の commit が失敗するがワーキングツリーには残る (ビルドはできるが履歴に残らない) ので `git config --global user.email/user.name` を先に設定すること
 - 2026-12-12: JSON 出力を自前ミニ実装から ujson (upickle 4.4.3、MIT) へ差し替え (Report.toJson、build.sbt に依存追加、NOTICE.md に upickle 追記)。ujson.write(indent=2) で e2e の `"key": value` 形式と整合維持。devhost で再ビルドして拡張e2e PASS=15 を回すのが残
+- 2026-12-12: Fedora 45 で vaddr0方式 (eb0a276) を v0.1.0 (7ea125c) に適用して再検証 → 拡張e2e PASS=14 FAIL=1。pid指定 (A/C/D) は leaky.c:18 (main) を還元成功。残り G2 (全プロセス scan-all) のみ失敗 → symbolizeStackAny を「callerを含むマッピングを持つ全候補 pid で addr2line を試し、有効 (?? でない) を返した最初の pid を採用」する方式へ修正 (非PIE低アドレス 0x4011ec が leaky 以外の非PIEプロセスにもマッチしていた罠)
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま
