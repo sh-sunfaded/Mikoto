@@ -101,7 +101,7 @@ object EbpfMemleak extends Detector:
       if links.isEmpty then Nil
       else
         val symbolize: Long => Vector[String] = symPid match
-          case Some(p) => callerPc => symbolizeStack(exeInfoOf(p), callerPc)
+          case Some(p) => callerPc => symbolizeStackPid(p, callerPc)
           case None => symbolizeStackAny
         try
           Thread.sleep(ScanWindowMs)
@@ -196,7 +196,7 @@ object EbpfMemleak extends Detector:
         if rc != 0 then Nil
         else
           val symbolize: Long => Vector[String] = pidFilter match
-            case Some(p) => callerPc => symbolizeStack(exeInfoOf(p), callerPc)
+            case Some(p) => callerPc => symbolizeStackPid(p, callerPc)
             case None => symbolizeStackAny
           aggregate(parseOutstanding(out)).map { case (callerPc, size, ptr) =>
             Finding(
@@ -274,17 +274,13 @@ object EbpfMemleak extends Detector:
       case None =>
         Vector("caller=0x" + callerPc.toHexString + " (no mapping found)")
 
-  /** /proc/<pid>/maps で最初のファイル付き行 (offset 0) = PIE の exe ベース。パスとベースを返す。 */
-  private def exeInfoOf(pid: Int): Option[(String, Long)] =
+  /** /proc/<pid>/maps で最初のファイル付き行 (offset 0) のパス = exe パスを返す。 */
+  private def exePathOf(pid: Int): Option[String] =
     Posix.readAllLoop("/proc/" + pid + "/maps").flatMap { s =>
       s.linesIterator.map(_.trim).filter(_.contains("/")).find { l =>
         val f = l.split("\\s+")
         f.length >= 6 && f(2) == "00000000"
-      }.map { l =>
-        val f = l.split("\\s+")
-        val base = java.lang.Long.parseUnsignedLong(f(0).split("-")(0), 16)
-        (f.drop(5).mkString(" "), base)
-      }
+      }.map { l => l.split("\\s+").drop(5).mkString(" ") }
     }
 
   private def parseNum(s: String): Long =
@@ -303,20 +299,26 @@ object EbpfMemleak extends Detector:
     val callers = parse(callerRe)
     sizes.flatMap { case (ptr, size) => callers.get(ptr).map(c => (ptr, size, c)) }.toList
 
-  /** リターンアドレスを exe ベースで引いて addr2line にかけ、stack 文字列に還元する。 */
-  private def symbolizeStack(exeInfo: Option[(String, Long)], callerPc: Long): Vector[String] =
-    exeInfo match
-      case Some((exe, base)) =>
-        val vaddr = callerPc - base - 1L // call 命令そのものに乗せるため -1
-        if vaddr < 0 then Vector("caller=0x" + callerPc.toHexString + " (outside exe)")
-        else
-          symbolize(exe, vaddr) match
-            case Some((func, fileLine)) =>
-              Vector(fileLine + " (" + func + ")", "at " + exe + "+0x" + vaddr.toHexString + " caller=0x" + callerPc.toHexString)
-            case None =>
-              Vector(exe + "+0x" + vaddr.toHexString + " (unsymbolized)", "caller=0x" + callerPc.toHexString)
+  /** pid 指定モードのシンボル還元。caller を含むマッピングを maps から探し、
+    * vaddr = caller - start + offset - 1 で addr2line にかける。
+    * 【罠】従来は「offset 0 の行の start = PIE の exe ベース」とみなして vaddr = caller - base - 1 としていたが、
+    * 非PIE バイナリ (Fedora の clang デフォルト等) では offset 0 行の ELF vaddr は 0 でなく start 自身なので vaddr が狂い、
+    * addr2line が ??:0 を返す (Fedora 実機検証 2026-12-12 で発覚)。マッピングの offset を織り込むこの方式なら PIE/非PIE 両対応。 */
+  private def symbolizeStackPid(pid: Int, callerPc: Long): Vector[String] =
+    findMapping(pid, callerPc - 1L) match
+      case Some((path, vaddr)) =>
+        // exe のマッピングなら /proc/<pid>/exe を優先して使う (deleted 対策)
+        val symPath =
+          if exePathOf(pid).exists(e => path == e || path == e + " (deleted)") && Posix.fileExists("/proc/" + pid + "/exe")
+          then "/proc/" + pid + "/exe"
+          else path
+        symbolize(symPath, vaddr) match
+          case Some((func, fileLine)) =>
+            Vector(fileLine + " (" + func + ")", s"at $symPath+0x${vaddr.toHexString} caller=0x${callerPc.toHexString}")
+          case None =>
+            Vector(s"$symPath+0x${vaddr.toHexString} (unsymbolized)", "caller=0x" + callerPc.toHexString)
       case None =>
-        Vector("caller=0x" + callerPc.toHexString + " (exe base unknown)")
+        Vector("caller=0x" + callerPc.toHexString + " (no mapping found)")
 
   /** addr2line 優先、無ければ llvm-symbolizer。どちらも無ければ None。 */
   private def symbolize(exe: String, vaddr: Long): Option[(String, String)] =
