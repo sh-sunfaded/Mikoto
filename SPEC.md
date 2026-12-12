@@ -108,8 +108,8 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 ### 5.1 eBPF memleak 検出方式 (未開放 outstanding 方式、2026-12-12 改訂)
 
 - libc の `malloc`/`calloc`/`realloc` に entry uprobe + uretprobe、`free` に uprobe を attach (libbpf 直叩き。uretprobe は `bpf_program__attach_uprobe` の retprobe=1、または UprobeOpts の `_4` フラグ)
-- entry で要求サイズと呼び出し元リターンアドレス ([sp] の値、helper 112 = `bpf_probe_read_user`) を pending map (key=pid_tgid) へ保存
-- uretprobe で返り値 ptr (ax) が非0なら allocs map (key=ptr, value=`struct alloc_info {size, caller, oldptr}`) へ記録。realloc は旧 ptr も削除
+- entry で要求サイズと呼び出し元リターンアドレス ([sp] の値、helper 112 = `bpf_probe_read_user`) と pidtgid を pending map (key=pid_tgid) へ保存
+- uretprobe で返り値 ptr (ax) が非0なら allocs map (key=ptr, value=`struct alloc_info {size, caller, oldptr, pidtgid}`) へ記録。realloc は旧 ptr も削除
 - `free` で allocs から delete。スキャン窓 (5秒) 後に残ったもの = 未開放 = リーク候補
 - ユーザランド側は allocs を読み、caller ごとに size を集約し、64KiB 未満は in-flight ノイズとして捨てる (ノイズ床。niri 実機検証で決定)
 - 旧「呼び出し元ごとの要求バイト総和 (gross)」方式は実プロセスで誤検出 (niri で 12.4MB/5s) したため廃止
@@ -170,4 +170,5 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: **Fedora でのビルド罠**: dnf に java/sbt パッケージ無し (トランザクションごと中止される)。coursier は `.gz` 付き URL (cs-x86_64-pc-linux-static.gz) が正解で、cs setup --yes で JVM+sbt が入る。sbt 2.1.2 + `%%%` の upickle 依存 (3257cd4) は coursier 版 sbt で `value %%% is not a member of String` エラー → v0.1.0 タグ (7ea125c) + fix の cherry-pick で回避。git identity 未設定だと cherry-pick の commit が失敗するがワーキングツリーには残る (ビルドはできるが履歴に残らない) ので `git config --global user.email/user.name` を先に設定すること
 - 2026-12-12: JSON 出力を自前ミニ実装から ujson (upickle 4.4.3、MIT) へ差し替え (Report.toJson、build.sbt に依存追加、NOTICE.md に upickle 追記)。ujson.write(indent=2) で e2e の `"key": value` 形式と整合維持。devhost で再ビルドして拡張e2e PASS=15 を回すのが残
 - 2026-12-12: Fedora 45 で vaddr0方式 (eb0a276) を v0.1.0 (7ea125c) に適用して再検証 → 拡張e2e PASS=14 FAIL=1。pid指定 (A/C/D) は leaky.c:18 (main) を還元成功。残り G2 (全プロセス scan-all) のみ失敗 → symbolizeStackAny を「callerを含むマッピングを持つ全候補 pid で addr2line を試し、有効 (?? でない) を返した最初の pid を採用」する方式へ修正 (非PIE低アドレス 0x4011ec が leaky 以外の非PIEプロセスにもマッチしていた罠)
+- 2026-12-12: 複数候補方式でも G2 が解決しないことが判明 (別の非PIEプロセスでも 0x4011eb に有効シンボルがあり得る)。正攻法として BPF 側の alloc_info に pidtgid を追加し、ユーザランドはその pid に対して symbolizeStackPid で還元する方式へ変更 (bpftrace フォールバックも @ap[ptr]=pid を追加)。全プロセススキャンでも還元元プロセスが一意に定まる
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま

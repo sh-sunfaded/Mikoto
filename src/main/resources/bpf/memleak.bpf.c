@@ -43,11 +43,14 @@ static long (*bpf_map_delete_elem)(void *map, const void *key) = (void *)3;
 static __u64 (*bpf_get_current_pid_tgid)(void) = (void *)14;
 static long (*bpf_probe_read_user)(void *dst, __u32 size, const void *unsafe_ptr) = (void *)112;
 
-/* allocs/pending の値: size と呼び出し元リターンアドレス (realloc のときは oldptr も) */
+/* allocs/pending の値: size と呼び出し元リターンアドレス (realloc のときは oldptr も)。
+ * pidtgid は「この alloc を行ったプロセス」の特定用 (全プロセススキャン時のシンボル還元に必須。
+ * 2026-12-12 Fedora実機: 非PIE低アドレスが別プロセスにもマッチして還元元を誤特定したため追加) */
 struct alloc_info {
     __u64 size;
     __u64 caller;
     __u64 oldptr; /* realloc の旧 ptr。それ以外は 0 */
+    __u64 pidtgid; /* bpf_get_current_pid_tgid() の値 (上位32bit = tgid = pid) */
 };
 
 /* config[0] = 対象 pid (0 = フィルタ無効 = 全プロセス) */
@@ -82,10 +85,10 @@ static __always_inline int target_pid_ok(void) {
     return (bpf_get_current_pid_tgid() >> 32) == *t;
 }
 
-/* entry: 要求サイズと caller を pending へ */
+/* entry: 要求サイズと caller と pidtgid を pending へ */
 static __always_inline int entry_alloc(struct pt_regs *ctx, __u64 size, __u64 oldptr) {
     if (!target_pid_ok()) return 0;
-    struct alloc_info in = {0, 0, 0};
+    struct alloc_info in = {0, 0, 0, 0};
     in.size = size;
     in.oldptr = oldptr;
     __u64 sp = PT_REGS_SP(ctx);
@@ -93,6 +96,7 @@ static __always_inline int entry_alloc(struct pt_regs *ctx, __u64 size, __u64 ol
     bpf_probe_read_user(&caller, sizeof(caller), (void *)sp); /* 呼び出し元リターンアドレス */
     in.caller = caller;
     __u64 id = bpf_get_current_pid_tgid();
+    in.pidtgid = id;
     bpf_map_update_elem(&pending, &id, &in, BPF_ANY);
     return 0;
 }

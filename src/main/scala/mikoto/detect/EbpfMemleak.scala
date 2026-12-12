@@ -105,8 +105,8 @@ object EbpfMemleak extends Detector:
           case None => symbolizeStackAny
         try
           Thread.sleep(ScanWindowMs)
-          aggregate(readAllocs(Libbpf.bpf_map__fd(allocsMap))).map { case (callerPc, size, ptr) =>
-            Finding(name, "outstanding-alloc", size, symbolize(callerPc) :+ ("ptr=0x" + ptr.toHexString), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis())
+          aggregate(readAllocs(Libbpf.bpf_map__fd(allocsMap))).map { case (callerPc, size, ptr, pidtgid) =>
+            Finding(name, "outstanding-alloc", size, symbolizeWithPid(pidtgid, callerPc, symbolize) :+ ("ptr=0x" + ptr.toHexString), Verdict.DefinitelySuspect, 0.95, System.currentTimeMillis())
           }
         finally
           links.foreach { case (_, l) => Libbpf.bpf_link__destroy(l) }
@@ -156,19 +156,19 @@ object EbpfMemleak extends Detector:
         None
 
 
-  /** allocs HASH map を総なめして (ptr -> size, callerPc) の一覧を読む。value は struct alloc_info (u64 x3) の先頭16バイト。 */
-  private def readAllocs(fd: CInt): List[(Long, Long, Long)] = Zone.acquire { implicit z =>
+  /** allocs HASH map を総なめして (ptr -> size, callerPc, pidtgid) の一覧を読む。value は struct alloc_info (u64 x4)。 */
+  private def readAllocs(fd: CInt): List[(Long, Long, Long, Long)] = Zone.acquire { implicit z =>
     if fd < 0 then Nil
     else
       val key = alloc[Long](1)
       val next = alloc[Long](1)
-      val value = alloc[Long](2) // struct alloc_info { size, caller, oldptr } のうち先頭2つだけ読む
-      var acc = List.empty[(Long, Long, Long)]
+      val value = alloc[Long](3) // struct alloc_info { size, caller, oldptr, pidtgid } の先頭3つを読む
+      var acc = List.empty[(Long, Long, Long, Long)]
       var rc = Libbpf.bpf_map_get_next_key(fd, null, next.asInstanceOf[Ptr[Byte]])
       while rc == 0 do
         key(0) = next(0)
         if Libbpf.bpf_map_lookup_elem(fd, key.asInstanceOf[Ptr[Byte]], value.asInstanceOf[Ptr[Byte]]) == 0 then
-          acc = (key(0), value(0), value(1)) :: acc // (ptr, size, caller)
+          acc = (key(0), value(0), value(1), value(3)) :: acc // (ptr, size, caller, pidtgid)
         rc = Libbpf.bpf_map_get_next_key(fd, key.asInstanceOf[Ptr[Byte]], next.asInstanceOf[Ptr[Byte]])
       acc
   }
@@ -187,21 +187,21 @@ object EbpfMemleak extends Detector:
         // interval で5秒後に exit、暴走対策に timeout 8 でも包む
         val pred = pidFilter.map(p => s"/pid == $p/").getOrElse("")
         def entry(sym: String, sizeExpr: String) =
-          s"uprobe:$libc:$sym $pred{ @s[tid] = $sizeExpr; @c[tid] = *((int64 *)reg(\"sp\")); ${if (sym == "realloc") "@o[tid] = arg0;" else ""} }"
+          s"uprobe:$libc:$sym $pred{ @s[tid] = $sizeExpr; @c[tid] = *((int64 *)reg(\"sp\")); @p[tid] = pid; ${if (sym == "realloc") "@o[tid] = arg0;" else ""} }"
         def ret(sym: String) =
-          s"uretprobe:$libc:$sym $pred{ if (retval != 0) { @a[retval] = @s[tid]; @ac[retval] = @c[tid]; ${if (sym == "realloc") "if (@o[tid] != 0) { delete(@a[@o[tid]]); delete(@ac[@o[tid]]); }" else ""}} delete(@s[tid]); delete(@c[tid]); ${if (sym == "realloc") "delete(@o[tid]);" else ""} }"
+          s"uretprobe:$libc:$sym $pred{ if (retval != 0) { @a[retval] = @s[tid]; @ac[retval] = @c[tid]; @ap[retval] = @p[tid]; ${if (sym == "realloc") "if (@o[tid] != 0) { delete(@a[@o[tid]]); delete(@ac[@o[tid]]); delete(@ap[@o[tid]]); }" else ""}} delete(@s[tid]); delete(@c[tid]); delete(@p[tid]); ${if (sym == "realloc") "delete(@o[tid]);" else ""} }"
         val script = (UprobeSymbols.map(s => entry(s, Map("malloc" -> "arg0", "calloc" -> "(arg0 * arg1)", "realloc" -> "arg1")(s)) + " " + ret(s)) :+
-          s"uprobe:$libc:free $pred{ delete(@a[arg0]); delete(@ac[arg0]); }").mkString(" ") + " interval:s:5 { exit(); }"
+          s"uprobe:$libc:free $pred{ delete(@a[arg0]); delete(@ac[arg0]); delete(@ap[arg0]); }").mkString(" ") + " interval:s:5 { exit(); }"
         val (rc, out) = Posix.runCaptureStdout(Vector(to, "8", bp, "-e", script))
         if rc != 0 then Nil
         else
           val symbolize: Long => Vector[String] = pidFilter match
             case Some(p) => callerPc => symbolizeStackPid(p, callerPc)
             case None => symbolizeStackAny
-          aggregate(parseOutstanding(out)).map { case (callerPc, size, ptr) =>
+          aggregate(parseOutstanding(out)).map { case (callerPc, size, ptr, pidtgid) =>
             Finding(
               detector = name, kind = "outstanding-alloc",
-              sizeBytes = size, stack = symbolize(callerPc) :+ ("ptr=0x" + ptr.toHexString),
+              sizeBytes = size, stack = symbolizeWithPid(pidtgid, callerPc, symbolize) :+ ("ptr=0x" + ptr.toHexString),
               verdict = Verdict.DefinitelySuspect,
               confidence = 0.95,
               sampledAtEpochMs = System.currentTimeMillis()
@@ -209,13 +209,18 @@ object EbpfMemleak extends Detector:
           }
       case _ => Nil
 
-  /** (ptr, size, caller) の生行を caller ごとに集約して (caller, size合計, 代表ptr) にし、
-    * ノイズ床未満を捨ててサイズ降順にする。 */
-  private def aggregate(rows: List[(Long, Long, Long)]): List[(Long, Long, Long)] =
+  /** (ptr, size, caller, pidtgid) の生行を caller ごとに集約して (caller, size合計, 代表ptr, 代表pidtgid) にし、
+    * ノイズ床未満を捨ててサイズ降順にする。pidtgid は全プロセススキャン時のシンボル還元 (どの pid か) に使う。 */
+  private def aggregate(rows: List[(Long, Long, Long, Long)]): List[(Long, Long, Long, Long)] =
     rows.groupBy(_._3).toList
-      .map { case (caller, xs) => (caller, xs.map(_._2).sum, xs.head._1) }
+      .map { case (caller, xs) => (caller, xs.map(_._2).sum, xs.head._1, xs.head._4) }
       .filter(_._2 >= NoiseFloorBytes)
       .sortBy(r => -r._2)
+
+  /** alloc の pidtgid から還元する。pid が取れれば pid 指定還元 (正確)、取れなければ全プロセス走査。 */
+  private def symbolizeWithPid(pidtgid: Long, callerPc: Long, fallback: Long => Vector[String]): Vector[String] =
+    val pid = (pidtgid >> 32).toInt
+    if pid > 0 then symbolizeStackPid(pid, callerPc) else fallback(callerPc)
 
   /** /proc/<pid>/maps から libc のパスを解決する (NixOS は /nix/store 経由でパスが一定しないため)。
     * 【罠】パス文字列の contains("libc") だと nix store のディレクトリ名 "...-glibc-2.44-57/lib/libpthread.so.0"
@@ -320,17 +325,21 @@ object EbpfMemleak extends Detector:
     if s.startsWith("0x") || s.startsWith("0X") then java.lang.Long.parseUnsignedLong(s.substring(2), 16)
     else s.toLong
 
-  /** bpftrace 出力から @a[ptr]: size と @ac[ptr]: caller を拾い、ptr で結合して (ptr, size, caller) にする。 */
-  private def parseOutstanding(out: String): List[(Long, Long, Long)] =
+  /** bpftrace 出力から @a[ptr]: size と @ac[ptr]: caller と @ap[ptr]: pid を拾い、ptr で結合して (ptr, size, caller, pid) にする。 */
+  private def parseOutstanding(out: String): List[(Long, Long, Long, Long)] =
     val sizeRe = "@a\\[(0x[0-9a-fA-F]+|-?[0-9]+)\\]\\s*:\\s*(-?[0-9]+)".r
     val callerRe = "@ac\\[(0x[0-9a-fA-F]+|-?[0-9]+)\\]\\s*:\\s*(-?[0-9]+)".r
+    val pidRe = "@ap\\[(0x[0-9a-fA-F]+|-?[0-9]+)\\]\\s*:\\s*(-?[0-9]+)".r
     def parse(re: scala.util.matching.Regex): Map[Long, Long] =
       out.linesIterator.flatMap { line =>
         re.findFirstMatchIn(line).map(m => (parseNum(m.group(1)), m.group(2).toLong))
       }.toMap
     val sizes = parse(sizeRe)
     val callers = parse(callerRe)
-    sizes.flatMap { case (ptr, size) => callers.get(ptr).map(c => (ptr, size, c)) }.toList
+    val pids = parse(pidRe)
+    sizes.flatMap { case (ptr, size) =>
+      for { c <- callers.get(ptr); p <- pids.get(ptr) } yield (ptr, size, c, p)
+    }.toList
 
   /** pid 指定モードのシンボル還元。caller を含むマッピングを maps から探し、
     * vaddr = vaddr0 + offset + (caller-1 - start) で addr2line にかける。
