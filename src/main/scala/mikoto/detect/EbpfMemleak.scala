@@ -41,7 +41,7 @@ object EbpfMemleak extends Detector:
         // uprobe を張ると、システム glibc をマップした別プロセスの malloc には発火しない
         // (devhost 実機 G2 FAIL、2026-12-12)。全プロセスの maps から libc パスの集合を取り、
         // それぞれの libc に uprobe を張る。シンボル還元は pidtgid 由来の pid 指定還元でよい。
-        val libcs = (listPids().flatMap(p => libcPathOf(p)) ++ libcPathOfSelf.toVector).distinct
+        val libcs = (listPids().flatMap(p => libcPathOf(p)) ++ libcPathOfSelf.toVector).distinct.toList
         val lib = runLibbpf(0L, libcs, None, env)
         if lib.nonEmpty then lib else runBpftrace(None)
 
@@ -80,7 +80,7 @@ object EbpfMemleak extends Detector:
     else obj
   }
 
-  private def attachAndCollect(configPid: Long, libc: String, symPid: Option[Int], obj: Ptr[Byte]): List[Finding] = Zone.acquire { implicit z =>
+  private def attachAndCollect(configPid: Long, libcs: List[String], symPid: Option[Int], obj: Ptr[Byte]): List[Finding] = Zone.acquire { implicit z =>
     val configMap = Libbpf.bpf_object__find_map_by_name(obj, toCString("config"))
     val allocsMap = Libbpf.bpf_object__find_map_by_name(obj, toCString("allocs"))
     if configMap == null || allocsMap == null then Nil
