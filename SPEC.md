@@ -128,8 +128,8 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 ## 7. 配布
 
 - 単一ネイティブバイナリ (起動 ms オーダー、「1コマンド実行」に合致)
-- 開発環境: flake.nix の devShell (`nix develop`) にビルド依存一式 (jdk17/sbt/clang/libbpf/bpftrace/elfutils/zlib/zstd/boehmgc/binutils + boehmgc ヘッダの CPATH とライブラリパス)。パッケージ derivation は sbt の依存取得がネットワーク前提のため未実装 (2026-12-12)
-- devhost (NixOS) 向け: nix derivation + autoPatchelfHook (buildInputs: libbpf, elfutils, zlib, zstd)
+- 開発環境: flake.nix の devShell (`nix develop`) にビルド依存一式 (jdk17/sbt/clang/libbpf/bpftrace/elfutils/zlib/zstd/boehmgc/binutils + boehmgc ヘッダの CPATH とライブラリパス)
+- NixOS 向けパッケージ: `nix build .#mikoto` (flake.nix の packages)。sbt 依存は FOD (sbtDeps) で事前取得し本番はオフラインビルド、autoPatchelfHook (buildInputs: libbpf, elfutils, zlib, zstd, boehmgc) で単一バイナリを result/bin/mikoto に配置。初回は outputHash が fakeSha256 なので hash mismatch に出る実ハッシュを転記して再ビルド (2026-12-12 実装)
 - FHS系ディストロ向け: 動的リンクバイナリをそのまま
 - 静的 musl 版は未決 (SCALANATIVE_LINKING_OPTIONS で詰める)
 

@@ -1,36 +1,28 @@
-# Mikoto 開発シェル (devhost / NixOS 向け)
+# Mikoto — NixOS / nix 向け flake
 #
 # 使い方:
-#   nix develop --command bash -c 'sbt nativeLink'
+#   nix develop --command bash -c 'sbt nativeLink'   # 開発シェル (従来どおり)
+#   nix build github:sh-sunfaded/Mikoto#mikoto     # パッケージ (単一ネイティブバイナリ)
+#   ./result/bin/mikoto probe
 #
-# パッケージ版 (nix derivation + autoPatchelfHook) は未実装です。
-# sbt の依存取得がネットワーク前提のため、現時点は devShell でビルド環境を
-# 揃える形に留めます。バイナリのビルド手順の正本は test/e2e/DEVHOST.md です。
+# パッケージ版の仕組み:
+#   sbt の依存取得はネットワーク前提なので、依存キャッシュ (coursier cache / sbt boot /
+#   sbt global base / ivy home) を fixed-output derivation (FOD) で事前取得し、
+#   本番ビルドはそれを読み取り専用の nix store から HOME 配下にコピーしてオフラインで回す。
+#   初回は sbtDeps の outputHash が lib.fakeSha256 なので hash mismatch エラーに「実ハッシュ」が
+#   表示される。それを下の outputHash に書き換えて再ビルドすること。
 {
-  description = "Mikoto - Linux memory-leak one-shot diagnostic CLI (dev shell)";
+  description = "Mikoto - Linux memory-leak one-shot diagnostic CLI (dev shell + package)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
-    { nixpkgs, ... }:
+    { self, nixpkgs }:
     let
       pkgs = import nixpkgs { system = "x86_64-linux"; };
-    in
-    {
-      devShells.x86_64-linux.default = pkgs.mkShell {
-        packages = with pkgs; [
-          jdk17
-          sbt
-          clang
-          libbpf
-          bpftrace
-          elfutils
-          zlib
-          zstd
-          boehmgc
-          binutils
-        ];
-        # Scala Native (boehm GC) 用のヘッダとリンクパス
+
+      # Scala Native (boehm GC) + libbpf 直叩きに必要なヘッダ/リンクパス (devShell と共通)
+      nativeEnv = {
         CPATH = "${pkgs.boehmgc.dev}/include";
         LIBRARY_PATH = pkgs.lib.makeLibraryPath [
           pkgs.boehmgc
@@ -39,6 +31,111 @@
           pkgs.zlib
           pkgs.zstd
         ];
+      };
+
+      # sbt 依存キャッシュの FOD。buildPhase で `sbt update` を回して $out に集める。
+      sbtDeps = pkgs.stdenvNoCC.mkDerivation {
+        pname = "mikoto-sbt-deps";
+        version = "0.1.0";
+        src = ./.;
+        nativeBuildInputs = [
+          pkgs.sbt
+          pkgs.jdk17
+        ];
+        buildPhase = ''
+          runHook preBuild
+          export HOME=$TMPDIR
+          mkdir -p $out
+          export COURSIER_CACHE=$out/coursier
+          sbt -batch \
+            -Dsbt.boot.directory=$out/sbt-boot \
+            -Dsbt.global.base=$out/sbt-global \
+            -Dsbt.ivy.home=$out/ivy \
+            update
+          runHook postBuild
+        '';
+        dontInstall = true;
+        outputHashMode = "recursive";
+        outputHashAlgo = "sha256";
+        # 初回は fake。nix build の hash mismatch エラーに出る実ハッシュをここへ転記する
+        outputHash = pkgs.lib.fakeSha256;
+      };
+
+      mikoto = pkgs.stdenv.mkDerivation (
+        {
+          pname = "mikoto";
+          version = "0.1.0";
+          src = ./.;
+          nativeBuildInputs = [
+            pkgs.sbt
+            pkgs.jdk17
+            pkgs.clang
+            pkgs.autoPatchelfHook
+          ];
+          buildInputs = [
+            pkgs.libbpf
+            pkgs.elfutils
+            pkgs.zlib
+            pkgs.zstd
+            pkgs.boehmgc
+          ];
+          buildPhase = ''
+            runHook preBuild
+            export HOME=$TMPDIR
+            # FOD で集めた依存キャッシュを書き込み可能な HOME 配下へコピーして使う
+            # (nix store は読み取り専用なので sbt/coursier の書き込みに耐えられない)
+            export COURSIER_CACHE=$HOME/coursier
+            cp -r ${sbtDeps}/coursier $HOME/coursier
+            chmod -R u+w $HOME/coursier
+            cp -r ${sbtDeps}/sbt-boot $HOME/sbt-boot
+            cp -r ${sbtDeps}/sbt-global $HOME/sbt-global
+            cp -r ${sbtDeps}/ivy $HOME/ivy
+            chmod -R u+w $HOME/sbt-boot $HOME/sbt-global $HOME/ivy
+            sbt -batch \
+              -Dsbt.boot.directory=$HOME/sbt-boot \
+              -Dsbt.global.base=$HOME/sbt-global \
+              -Dsbt.ivy.home=$HOME/ivy \
+              nativeLink
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            bin=$(find target -type f -perm -u+x -not -path "*classes*" -not -name "*.o" | head -1)
+            install -Dm755 "$bin" "$out/bin/mikoto"
+            runHook postInstall
+          '';
+          meta = with pkgs.lib; {
+            description = "Linux memory-leak one-shot diagnostic CLI (single native binary)";
+            license = licenses.lgpl3Only;
+            mainProgram = "mikoto";
+            platforms = platforms.linux;
+          };
+        }
+        // nativeEnv
+      );
+    in
+    {
+      devShells.x86_64-linux.default = pkgs.mkShell (
+        {
+          packages = with pkgs; [
+            jdk17
+            sbt
+            clang
+            libbpf
+            bpftrace
+            elfutils
+            zlib
+            zstd
+            boehmgc
+            binutils
+          ];
+        }
+        // nativeEnv
+      );
+
+      packages.x86_64-linux = {
+        inherit mikoto;
+        default = mikoto;
       };
     };
 }

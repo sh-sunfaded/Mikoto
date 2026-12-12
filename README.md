@@ -27,7 +27,7 @@ eBPF memleak (libbpf 直叩き優先、bpftrace 子プロセスはフォール�
 
 libc の `malloc` / `calloc` / `realloc` に entry uprobe と uretprobe を、`free` に uprobe を張る。
 
-- entry で要求サイズと呼び出し元リターンアドレスを pending に保存し、uretprobe で返り値 ptr が非0なら `allocs[ptr] = {size, caller}` に記録
+- entry で要求サイズと呼び出し元リターンアドレスと pidtgid を pending に保存し、uretprobe で返り値 ptr が非0なら `allocs[ptr] = {size, caller, oldptr, pidtgid}` に記録
 - `free` (と realloc の旧 ptr) で `allocs` から削除
 - スキャン窓 (5秒) の最後に残ったものだけが「未開放 = リーク候補」。caller ごとに集約し、64KiB 未満は in-flight ノイズとして捨てる
 
@@ -50,20 +50,31 @@ CapabilityBoundingSet=CAP_BPF CAP_PERFMON
 Scala 3.9 LTS + Scala Native 0.5.13、sbt 2.1.2。詳細は [SPEC.md](SPEC.md) を参照。
 ビルド時に `memleak.bpf.c` を `clang -target bpf` で .o 化してバイナリに埋め込む (BPF バックエンド付き clang が必要)。
 
+### NixOS / nix でのインストール
+
+```sh
+nix build github:sh-sunfaded/Mikoto#mikoto
+./result/bin/mikoto probe
+```
+
+パッケージは単一ネイティブバイナリを `result/bin/mikoto` に配置する (flake.nix の `packages`、autoPatchelfHook で libbpf/elfutils/zlib/zstd/boehmgc を自動解決)。
+sbt の依存は fixed-output derivation でオフライン取得する方式。初回ビルド時は依存ハッシュが未設定のため `hash mismatch` エラーに実ハッシュが表示されるので、表示された値を flake.nix の `sbtDeps.outputHash` に転記して再ビルドする。
+
 ## テスト
 
 CI ではなく **実機 (devhost, NixOS) で仮想環境を立てて、わざとメモリリークを起こさせて検出する** 形を正本とする。
 手順は [test/e2e/DEVHOST.md](test/e2e/DEVHOST.md) を参照。
 
 - `test/e2e/run-e2e.sh` — 正本ランナー (probe/trend/scan の一括検収)
-- `test/e2e/run-e2e-extended.sh` — 拡張スイート 7ケース15チェック (malloc/calloc リーク検出、clean、pid フィルタ、存在しない pid、非特権 probe、全プロセス一括 scan)。2026-12-12 時点 **PASS=13 FAIL=0** で検収済み (case G 追加後は 15 チェック)
+- `test/e2e/run-e2e-extended.sh` — 拡張スイート 7ケース15チェック (malloc/calloc リーク検出、clean、pid フィルタ、存在しない pid、非特権 probe、全プロセス一括 scan)。2026-12-12 時点 **PASS=15 FAIL=0** で devhost (NixOS) と Fedora 45 (fc45) の両方で検収済み
 - 実機 (名前空間なし) でも検証済み: 非リークの niri は Clean exit=0、リークするプロセスは `leaky.c:18` を指して DefinitelySuspect exit=1
 
 ## 全プロセス一括スキャン
 
 `scan` に `--pid` を付けないと全プロセスを対象にする。内部では config の pid を 0 (フィルタ無効) にし、
-uprobe は libc ファイルに張るだけなので全プロセスに効く。スタック還元は caller アドレスを含むマッピングを
-`/proc/*/maps` から探して `addr2line` にかける (pid 付きで出力される)。
+uprobe は libc ファイルに張るだけなので全プロセスに効く。スタック還元は alloc レコードに記録した pidtgid から
+還元元プロセスを特定し (`/proc/<pid>/maps` のマッピング + ELF のベース vaddr を織り込んだ vaddr 計算)、
+`addr2line` にかける (pid 付きで出力される)。
 
 ## ライセンス
 
