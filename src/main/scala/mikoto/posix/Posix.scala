@@ -53,6 +53,26 @@ object Posix:
         C.close(fd)
   }
 
+  /** readAllLoop のバイト版 (ELFヘッダ読みなどバイナリを読む場合)。 */
+  def readAllBytesLoop(path: String): Option[Array[Byte]] = Zone.acquire { implicit z =>
+    val fd = C.open(toCString(path), O_RDONLY, 0)
+    if fd < 0 then None
+    else
+      val baos = new java.io.ByteArrayOutputStream
+      val buf = alloc[Byte](8192)
+      try
+        var n = C.read(fd, buf, 8192.toUSize)
+        while n > 0 do
+          var i = 0
+          while i < n.toInt do
+            baos.write(!(buf + i))
+            i += 1
+          n = C.read(fd, buf, 8192.toUSize)
+        if n < 0 then None else Some(baos.toByteArray)
+      finally
+        C.close(fd)
+  }
+
   def fileExists(path: String): Boolean = Zone.acquire { implicit z =>
     C.access(toCString(path), F_OK) == 0
   }

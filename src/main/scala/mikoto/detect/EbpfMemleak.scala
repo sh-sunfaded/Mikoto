@@ -243,8 +243,8 @@ object EbpfMemleak extends Detector:
     if rc != 0 then Vector.empty
     else out.linesIterator.filter(_.nonEmpty).filter(_.forall(_.isDigit)).map(_.toInt).toVector
 
-  /** addr を含むファイル付きマッピングを pid の maps から探し (path, vaddr) を返す。vaddr = addr - start + offset。 */
-  private def findMapping(pid: Int, addr: Long): Option[(String, Long)] =
+  /** addr を含むファイル付きマッピングを pid の maps から探し (path, start, offset) を返す。 */
+  private def findMapping(pid: Int, addr: Long): Option[(String, Long, Long)] =
     Posix.readAllLoop("/proc/" + pid + "/maps").flatMap { s =>
       s.linesIterator.map(_.trim).filter(_.contains("/")).map { l =>
         val f = l.split("\\s+")
@@ -253,8 +253,31 @@ object EbpfMemleak extends Detector:
          java.lang.Long.parseUnsignedLong(f(2), 16),
          f.drop(5).mkString(" "))
       }.find { case (st, en, _, _) => st <= addr && addr < en }
-        .map { case (st, _, off, path) => (path, addr - st + off) }
+        .map { case (st, _, off, path) => (path, st, off) }
     }
+
+  /** ELF64 の最初の PT_LOAD (p_offset==0) の p_vaddr を読む。PIEなら0、非PIEなら0x400000等。
+    * maps の (start, offset) から ELF vaddr への正しい変換は vaddr = vaddr0 + offset + (addr - start)。
+    * vaddr0 無しの変換は非PIEで狂う (Fedora実機 2026-12-12)。 */
+  private def elfBaseVaddr(exePath: String): Long =
+    Posix.readAllBytesLoop(exePath) match
+      case None => 0L
+      case Some(bytes) =>
+        if bytes.length < 64 || bytes(0) != 0x7f.toByte || bytes(1) != 'E'.toByte || bytes(2) != 'L'.toByte || bytes(3) != 'F'.toByte then 0L
+        else
+          def u16(o: Int): Long = (bytes(o) & 0xffL) | ((bytes(o + 1) & 0xffL) << 8)
+          def u32(o: Int): Long = u16(o) | (u16(o + 2) << 16)
+          def u64(o: Int): Long = u32(o) | (u32(o + 4) << 32)
+          val phoff = u64(0x20).toInt
+          val phentsize = u16(0x36).toInt
+          val phnum = u16(0x38).toInt
+          var vaddr0 = 0L
+          var i = 0
+          while i < phnum do
+            val p = phoff + i * phentsize
+            if u32(p) == 1L && u64(p + 8) == 0L then vaddr0 = u64(p + 16) // PT_LOAD かつ p_offset==0
+            i += 1
+          vaddr0
 
   /** 全プロセスモードのシンボル還元: callerPc を含むマッピングを全 pid の maps から探して addr2line にかける。 */
   private def symbolizeStackAny(callerPc: Long): Vector[String] =
@@ -262,10 +285,12 @@ object EbpfMemleak extends Detector:
       .map(p => (p, findMapping(p, callerPc - 1L)))
       .collectFirst { case (p, Some(m)) => (p, m) }
     hit match
-      case Some((pid, (path, vaddr))) =>
+      case Some((pid, (path, start, off))) =>
         // exe が削除/上書きされていると maps の "(deleted)" パスでは addr2line が読めないため
         // /proc/<pid>/exe を優先して使う (dangling symlink だがカーネルが開いてくれる)
         val symPath = if Posix.fileExists("/proc/" + pid + "/exe") then "/proc/" + pid + "/exe" else path
+        // vaddr = vaddr0 + offset + (caller-1 - start)。vaddr0 は exe の ELF phdr から読む (PIE=0, 非PIE=0x400000)
+        val vaddr = elfBaseVaddr(symPath) + off + (callerPc - 1L - start)
         symbolize(symPath, vaddr) match
           case Some((func, fileLine)) =>
             Vector(fileLine + " (" + func + ")", s"pid=$pid at $symPath+0x${vaddr.toHexString} caller=0x${callerPc.toHexString}")
@@ -300,18 +325,20 @@ object EbpfMemleak extends Detector:
     sizes.flatMap { case (ptr, size) => callers.get(ptr).map(c => (ptr, size, c)) }.toList
 
   /** pid 指定モードのシンボル還元。caller を含むマッピングを maps から探し、
-    * vaddr = caller - start + offset - 1 で addr2line にかける。
-    * 【罠】従来は「offset 0 の行の start = PIE の exe ベース」とみなして vaddr = caller - base - 1 としていたが、
-    * 非PIE バイナリ (Fedora の clang デフォルト等) では offset 0 行の ELF vaddr は 0 でなく start 自身なので vaddr が狂い、
-    * addr2line が ??:0 を返す (Fedora 実機検証 2026-12-12 で発覚)。マッピングの offset を織り込むこの方式なら PIE/非PIE 両対応。 */
+    * vaddr = vaddr0 + offset + (caller-1 - start) で addr2line にかける。
+    * 【罠】「offset 0 の行の start = PIE の exe ベース」という前提は非PIE では崩壊する (Fedora 実機検証 2026-12-12)。
+    * 非PIE (Fedora の clang デフォルト等) では vaddr0 = 0x400000 であり、これを知らず vaddr = caller-start+offset-1
+    * だけで計算すると 0x400000 だけずれて addr2line が ??:0 を返す。vaddr0 は exe の ELF phdr (最初の PT_LOAD の
+    * p_vaddr) から読む (elfBaseVaddr)。この方式なら PIE (vaddr0=0) / 非PIE 両対応。 */
   private def symbolizeStackPid(pid: Int, callerPc: Long): Vector[String] =
     findMapping(pid, callerPc - 1L) match
-      case Some((path, vaddr)) =>
+      case Some((path, start, off)) =>
         // exe のマッピングなら /proc/<pid>/exe を優先して使う (deleted 対策)
         val symPath =
           if exePathOf(pid).exists(e => path == e || path == e + " (deleted)") && Posix.fileExists("/proc/" + pid + "/exe")
           then "/proc/" + pid + "/exe"
           else path
+        val vaddr = elfBaseVaddr(symPath) + off + (callerPc - 1L - start)
         symbolize(symPath, vaddr) match
           case Some((func, fileLine)) =>
             Vector(fileLine + " (" + func + ")", s"at $symPath+0x${vaddr.toHexString} caller=0x${callerPc.toHexString}")
