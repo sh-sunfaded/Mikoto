@@ -175,4 +175,5 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: **nix パッケージ実装** (195b202): flake.nix に packages.mikoto (FOD で sbt 依存をオフライン化 + autoPatchelfHook)。初回は sbtDeps.outputHash が fakeSha256 なので hash mismatch の実ハッシュを転記して再ビルド
 - 2026-12-12: nix FOD の罠 — sbt 2.x は server socket を global base 配下に作るが nix store パスだと AF_UNIX 108B 制限で「socket file absolute path too long」になる。SBT_GLOBAL_SERVER_DIR を $TMPDIR の短いパスに向けて回避 (FOD と本番の両 buildPhase)
 - 2026-12-12: nix FOD の罠2 — FOD は出力が再現可能でなければならないが、sbt 2.x が書く server socket / *.lock / *.log は実行ごとに内容が変わり hash mismatch の got が毎回変わる。buildPhase 後にそれらを削除して正規化する (rm -rf $out/sbt-global/server + find -name '*.lock' 等を delete)
+- 2026-12-12: nix FOD の罠3 — sbt 2.x のプロセスキャッシュ `sbt-global/cache/v2/proc/*.json` も実行ごとに変わる (ファイルハッシュdiffで特定)。rm -rf $out/sbt-global/cache で正規化
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま

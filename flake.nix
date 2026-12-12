@@ -60,6 +60,9 @@
           # sbt 2.x が書く server socket / lock / log は実行ごとに内容が変わるので除去する
           # (2026-12-12 実機: hash mismatch の got が2回で相違した)
           rm -rf $out/sbt-global/server
+          # 【罠】sbt 2.x のプロセスキャッシュ (sbt-global/cache/v2/proc/*.json) は実行ごとに
+          # 内容が変わり FOD のハッシュを不安定にする (2026-12-12 実機: ファイルハッシュdiffで特定)
+          rm -rf $out/sbt-global/cache
           find $out \( -name '*.lock' -o -name '*.log' -o -name 'sock' -o -name '*.tmp' \) -delete
           # デバッグ: 各ファイルのハッシュを全ログ出力 (nix build -L で見て2回比較し、どのファイルが
           # 実行ごとに変わるか特定する。特定できたら正規化対象に追加してこの行は消してよい)
