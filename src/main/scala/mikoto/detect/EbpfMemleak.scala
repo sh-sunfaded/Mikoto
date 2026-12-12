@@ -33,35 +33,37 @@ object EbpfMemleak extends Detector:
   def run(env: Env, target: Target): List[Finding] =
     target match
       case Target.Pid(pid) =>
-        val lib = runLibbpf(pid.toLong, libcPathOf(pid), Some(pid), env)
+        val lib = runLibbpf(pid.toLong, libcPathOf(pid).toList, Some(pid), env)
         if lib.nonEmpty then lib else runBpftrace(Some(pid))
       case Target.AllProcesses =>
         // config pid=0 = 全プロセス (BPF 側 target_pid_ok が 0 をフィルタ無効と解釈する)。
-        // uprobe は libc ファイルに張るので対象プロセスの libc さえ分かればよい: 自プロセスの libc を使う。
-        // シンボル還元は /proc/*/maps 走査で caller を含むマッピングを探す方式に切り替える。
-        val libc = libcPathOfSelf
-        val lib = runLibbpf(0L, libc, None, env)
+        // 【罠】uprobe は「libc ファイル + offset」で張るので、自プロセス (nix glibc) の libc だけに
+        // uprobe を張ると、システム glibc をマップした別プロセスの malloc には発火しない
+        // (devhost 実機 G2 FAIL、2026-12-12)。全プロセスの maps から libc パスの集合を取り、
+        // それぞれの libc に uprobe を張る。シンボル還元は pidtgid 由来の pid 指定還元でよい。
+        val libcs = (listPids().flatMap(p => libcPathOf(p)) ++ libcPathOfSelf.toVector).distinct
+        val lib = runLibbpf(0L, libcs, None, env)
         if lib.nonEmpty then lib else runBpftrace(None)
 
   // ---- libbpf 直叩き ----
 
   /** @param configPid config map に書く pid (0 = 全プロセス)
     * @param symPid シンボル還元に使う pid (Some) か、全プロセス走査 (None) */
-  private def runLibbpf(configPid: Long, libc: Option[String], symPid: Option[Int], env: Env): List[Finding] =
+  /** @param configPid config map に書く pid (0 = 全プロセス)
+    * @param libcs uprobe を張る libc パスの集合 (全プロセススキャンでは複数)
+    * @param symPid シンボル還元に使う pid (Some) か、全プロセス走査 (None) */
+  private def runLibbpf(configPid: Long, libcs: List[String], symPid: Option[Int], env: Env): List[Finding] =
     val can = (env.capsEff.contains("CAP_BPF") || env.unprivilegedBpfDisabled == 0) && env.hasBtf
-    if !can then Nil
-    else
-      libc match
-        case Some(l) => Zone.acquire { implicit z => libbpfSession(configPid, l, symPid) }
-        case None => Nil
+    if !can || libcs.isEmpty then Nil
+    else Zone.acquire { implicit z => libbpfSession(configPid, libcs, symPid) }
 
-  private def libbpfSession(configPid: Long, libc: String, symPid: Option[Int]): List[Finding] = Zone.acquire { implicit z =>
+  private def libbpfSession(configPid: Long, libcs: List[String], symPid: Option[Int]): List[Finding] = Zone.acquire { implicit z =>
     val obj = openEmbedded()
     if obj == null then Nil
     else
       try
         if Libbpf.bpf_object__load(obj) != 0 then Nil
-        else attachAndCollect(configPid, libc, symPid, obj)
+        else attachAndCollect(configPid, libcs, symPid, obj)
       finally
         Libbpf.bpf_object__close(obj)
   }
@@ -89,14 +91,17 @@ object EbpfMemleak extends Detector:
       val cfgVal = alloc[Long](1)
       cfgVal(0) = configPid
       Libbpf.bpf_map_update_elem(Libbpf.bpf_map__fd(configMap), cfgKey.asInstanceOf[Ptr[Byte]], cfgVal.asInstanceOf[Ptr[Byte]], 0.toULong)
-      // 各シンボルの entry/uretprobe + free の uprobe を attach
+      // 各シンボルの entry/uretprobe + free の uprobe を「libc ごとに」attach する
+      // (uprobe は libc ファイル単位なので別 libc のプロセスには別ファイルへの attach が要る)
       val progs = UprobeSymbols.flatMap(sym => Vector(("on_" + sym, sym, false), ("on_" + sym + "_ret", sym, true))) :+ (("on_free", "free", false))
       val links = progs.flatMap { case (progName, sym, retprobe) =>
         val prog = Libbpf.bpf_object__find_program_by_name(obj, toCString(progName))
-        if prog == null then None
+        if prog == null then Nil
         else
-          val l = attachUprobe(prog, libc, sym, retprobe)
-          if l == null then None else Some((progName, l))
+          libcs.flatMap { l =>
+            val link = attachUprobe(prog, l, sym, retprobe)
+            if link == null then Nil else List((progName + "@" + l, link))
+          }
       }
       if links.isEmpty then Nil
       else

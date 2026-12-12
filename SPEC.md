@@ -180,4 +180,5 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: nix 本番ビルドの罠 — sbt 2.x はデフォルト coursier のため FOD 出力に ivy ディレクトリが存在せず `cp -r ${sbtDeps}/ivy` が失敗する。本番 buildPhase のコピーを存在チェック付きループに変更 (FOD 側を触るとハッシュが変わるので本番側でガード)
 - 2026-12-12: nix 本番ビルドの罠2 — sandbox の stdenv には `which` が無いため scala-native の Discover が「Cannot run program \"which\"」で死ぬ → nativeBuildInputs に pkgs.which 追加。また `clang -target bpf` は wrapped clang が拒否するため pkgs.llvmPackages.clang-unwrapped も追加 (build.sbt が PATH から clang-unwrapped を探す)
 - 2026-12-12: nix 本番ビルドの罠3 — nixpkgs stdenv の hardening 既定値 `-fzero-call-used-regs=used-gpr` が `clang -target bpf` では「unsupported option ... for target 'bpf'」で error になる (wrapped clang が PATH で先に拾われる)。本番 derivation に `hardeningDisable = [ "all" ];` を追加して回避 (BPF obj は wrapped clang で十分)
+- 2026-12-12: scan-all (Target.AllProcesses) の罠 — uprobe は「libc ファイル + offset」単位で張るため、自プロセス (nix glibc) の libc だけに張るとシステム glibc 側のプロセスの malloc に発火しない (devhost 実機 G2 FAIL)。全プロセスの /proc/*/maps から libc パス集合を取り distinct してそれぞれに attach する方式に修正 (EbpfMemleak.scala の runLibbpf/libbpfSession/attachAndCollect を libcs: List[String] 化)
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま
