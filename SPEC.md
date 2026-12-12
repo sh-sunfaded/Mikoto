@@ -178,4 +178,5 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: nix FOD の罠3 — sbt 2.x のプロセスキャッシュ `sbt-global/cache/v2/proc/*.json` も実行ごとに変わる (ファイルハッシュdiffで特定)。rm -rf $out/sbt-global/cache で正規化
 - 2026-12-12: sbtDeps の実ハッシュ確定: 正規化後に got が2回一致した `sha256-TiiM2Xud1y/1Ya6mtX/9itWMUvDwpmAaAx9PIz2VgCU=` を outputHash に設定済み (flake.nix)
 - 2026-12-12: nix 本番ビルドの罠 — sbt 2.x はデフォルト coursier のため FOD 出力に ivy ディレクトリが存在せず `cp -r ${sbtDeps}/ivy` が失敗する。本番 buildPhase のコピーを存在チェック付きループに変更 (FOD 側を触るとハッシュが変わるので本番側でガード)
+- 2026-12-12: nix 本番ビルドの罠2 — sandbox の stdenv には `which` が無いため scala-native の Discover が「Cannot run program \"which\"」で死ぬ → nativeBuildInputs に pkgs.which 追加。また `clang -target bpf` は wrapped clang が拒否するため pkgs.llvmPackages.clang-unwrapped も追加 (build.sbt が PATH から clang-unwrapped を探す)
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま

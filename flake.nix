@@ -87,6 +87,11 @@
             pkgs.sbt
             pkgs.jdk17
             pkgs.clang
+            # 【罠】nix sandbox の stdenv には which が無いため scala-native の Discover が
+            # 「Cannot run program \"which\"」で死ぬ。また BPF target には unwrapped clang が必要
+            # (wrapped clang は -target bpf を拒否する) (2026-12-12 実機発覚)
+            pkgs.which
+            pkgs.llvmPackages.clang-unwrapped
             pkgs.autoPatchelfHook
           ];
           buildInputs = [
