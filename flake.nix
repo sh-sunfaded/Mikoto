@@ -56,6 +56,11 @@
             -Dsbt.global.base=$out/sbt-global \
             -Dsbt.ivy.home=$out/ivy \
             update
+          # 【罠】FOD は出力が実行ごとに再現可能でなければならない (hash mismatch)。
+          # sbt 2.x が書く server socket / lock / log は実行ごとに内容が変わるので除去する
+          # (2026-12-12 実機: hash mismatch の got が2回で相違した)
+          rm -rf $out/sbt-global/server
+          find $out \( -name '*.lock' -o -name '*.log' -o -name 'sock' -o -name '*.tmp' \) -delete
           runHook postBuild
         '';
         dontInstall = true;
