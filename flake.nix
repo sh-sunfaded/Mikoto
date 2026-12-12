@@ -61,6 +61,11 @@
           # (2026-12-12 実機: hash mismatch の got が2回で相違した)
           rm -rf $out/sbt-global/server
           find $out \( -name '*.lock' -o -name '*.log' -o -name 'sock' -o -name '*.tmp' \) -delete
+          # デバッグ: 各ファイルのハッシュを全ログ出力 (nix build -L で見て2回比較し、どのファイルが
+          # 実行ごとに変わるか特定する。特定できたら正規化対象に追加してこの行は消してよい)
+          echo "== mikoto-deps-filehash-begin =="
+          find $out -type f -print0 | sort -z | xargs -0 sha256sum
+          echo "== mikoto-deps-filehash-end =="
           runHook postBuild
         '';
         dontInstall = true;
