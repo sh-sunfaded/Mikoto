@@ -152,7 +152,7 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 ## 10. 未決
 
 1. ビルドツール: sbt 2.1.2 (現状) vs scala-cli
-2. ~~JSON: 自前ミニ出力 (現状) vs ujson (upickle)~~ → **決定済み**: ujson (upickle 4.4.3) 採用 (2026-12-12)
+2. JSON 出力: **自前ミニ実装に固定**。ujson (upickle) は `%%%` 演算子が sbt 2.1.2 で解決できずビルド不可 (nix sbt と coursier 版 sbt の両方で確認、2026-12-12)。3257cd4 は撤回し v0.1.0 の自前実装に戻した
 3. 公式配布: 動的 (nix/FHS) vs 静的 musl
 4. ~~ライセンス NOTICE 同梱の最終確認~~ → **決定済み**: NOTICE.md を同梱 (v0.1.0、2026-12-12)
 5. trend サンプルの judge への受け渡し (Finding埋め込み vs 別チャネル)
@@ -171,4 +171,6 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: JSON 出力を自前ミニ実装から ujson (upickle 4.4.3、MIT) へ差し替え (Report.toJson、build.sbt に依存追加、NOTICE.md に upickle 追記)。ujson.write(indent=2) で e2e の `"key": value` 形式と整合維持。devhost で再ビルドして拡張e2e PASS=15 を回すのが残
 - 2026-12-12: Fedora 45 で vaddr0方式 (eb0a276) を v0.1.0 (7ea125c) に適用して再検証 → 拡張e2e PASS=14 FAIL=1。pid指定 (A/C/D) は leaky.c:18 (main) を還元成功。残り G2 (全プロセス scan-all) のみ失敗 → symbolizeStackAny を「callerを含むマッピングを持つ全候補 pid で addr2line を試し、有効 (?? でない) を返した最初の pid を採用」する方式へ修正 (非PIE低アドレス 0x4011ec が leaky 以外の非PIEプロセスにもマッチしていた罠)
 - 2026-12-12: 複数候補方式でも G2 が解決しないことが判明 (別の非PIEプロセスでも 0x4011eb に有効シンボルがあり得る)。正攻法として BPF 側の alloc_info に pidtgid を追加し、ユーザランドはその pid に対して symbolizeStackPid で還元する方式へ変更 (bpftrace フォールバックも @ap[ptr]=pid を追加)。全プロセススキャンでも還元元プロセスが一意に定まる
+- 2026-12-12: **upickle (%%%) 撤回** — nix sbt でも Fedora の coursier 版 sbt 2.1.2 でも `value %%% is not a member of String` でビルド不可が確定したため、3257cd4 を撤回し Report.scala は v0.1.0 の自前ミニ JSON 出力に戻した。%%% は sbt-scala-native の autoImport 由来のはずだが sbt 2.1.2 環境では解決されない
+- 2026-12-12: **nix パッケージ実装** (195b202): flake.nix に packages.mikoto (FOD で sbt 依存をオフライン化 + autoPatchelfHook)。初回は sbtDeps.outputHash が fakeSha256 なので hash mismatch の実ハッシュを転記して再ビルド
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま

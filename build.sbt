@@ -22,8 +22,6 @@ lazy val root = (project in file("."))
   .enablePlugins(ScalaNativePlugin)
   .settings(
     name := "mikoto",
-    // JSON レポート出力は ujson (upickle) で行う。MIT ライセンス、Scala Native 0.5 対応 (2026-12-12 自前ミニ出力から差し替え)
-    libraryDependencies += "com.lihaoyi" %%% "upickle" % "4.4.3",
     compileBpfObj := Def.uncached { // sbt 2.x はキャッシュ付きタスクの出力に File を許さないので uncached で囲む
       val log = streams.value.log
       val bpfSrc = (Compile / resourceDirectory).value / "bpf" / "memleak.bpf.c" // sourceDirectory は既に src/main なので resourceDirectory を使う

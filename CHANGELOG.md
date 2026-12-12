@@ -4,7 +4,9 @@
 
 ### 変更
 
-- JSON レポート出力を自前ミニ実装から ujson (upickle 4.4.3, MIT) に差し替え (2026-12-12)。文字列エスケープの堅牢化。pretty print (indent=2) は従来どおりで e2e の grep と整合
+- JSON レポート出力は自前ミニ実装のまま (2026-12-12)。ujson (upickle) は sbt 2.1.2 で %%% が解決できずビルド不可のため見送り。pretty print (indent=2) は従来どおりで e2e の grep と整合
+- nix パッケージ追加: `nix build .#mikoto` (FOD で sbt 依存をオフライン化、単一ネイティブバイナリを result/bin/mikoto に配置)
+- Fedora 45 (fc45) 実機検証でも拡張e2e PASS=15 FAIL=0 (非PIE対応の vaddr0 方式 + pidtgid 記録による還元元特定)
 
 ## v0.1.0 (2026-12-12)
 

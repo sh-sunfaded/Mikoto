@@ -5,32 +5,32 @@ import mikoto.detect.Verdict
 import mikoto.probe.Env
 
 object Report:
-  /** JSON レポート。ujson (upickle) で組み立て、indent=2 の pretty print で返す。
-    * (2026-12-12: 自前ミニ出力から ujson へ差し替え。文字列エスケープも ujson 任せになり堅牢化。
-    *  e2e は "key": value 形式 (コロン+スペース) で grep するので indent=2 は維持すること) */
+  private def q(s: String): String = "\"" + s + "\""
+
   def toJson(env: Env, fs: List[Finding], verdict: Verdict): String =
-    val findings = fs.map { f =>
-      ujson.Obj(
-        "detector" -> f.detector,
-        "kind" -> f.kind,
-        "sizeBytes" -> f.sizeBytes,
-        "stack" -> f.stack,
-        "verdict" -> f.verdict.toString,
-        "confidence" -> f.confidence,
-        "sampledAtEpochMs" -> f.sampledAtEpochMs
-      )
+    val sb = new StringBuilder
+    sb.append("{" + "\n")
+    sb.append("  " + q("kernel") + ": " + q(env.kernel) + ",\n")
+    sb.append("  " + q("hasBtf") + ": " + env.hasBtf + ",\n")
+    sb.append("  " + q("capsEff") + ": [" + env.capsEff.map(q).mkString(", ") + "],\n")
+    sb.append("  " + q("kmemleakAvailable") + ": " + env.kmemleakAvailable + ",\n")
+    sb.append("  " + q("unprivilegedBpfDisabled") + ": " + env.unprivilegedBpfDisabled + ",\n")
+    sb.append("  " + q("externalTools") + ": [" + env.externalTools.map(q).mkString(", ") + "],\n")
+    sb.append("  " + q("verdict") + ": " + q(verdict.toString) + ",\n")
+    sb.append("  " + q("findings") + ": [\n")
+    fs.zipWithIndex.foreach { case (f, i) =>
+      sb.append("    {\n")
+      sb.append("      " + q("detector") + ": " + q(f.detector) + ",\n")
+      sb.append("      " + q("kind") + ": " + q(f.kind) + ",\n")
+      sb.append("      " + q("sizeBytes") + ": " + f.sizeBytes + ",\n")
+      sb.append("      " + q("stack") + ": [" + f.stack.map(q).mkString(", ") + "],\n")
+      sb.append("      " + q("verdict") + ": " + q(f.verdict.toString) + ",\n")
+      sb.append("      " + q("confidence") + ": " + f.confidence + ",\n")
+      sb.append("      " + q("sampledAtEpochMs") + ": " + f.sampledAtEpochMs + "\n")
+      sb.append(if i == fs.size - 1 then "    }\n" else "    },\n")
     }
-    val obj = ujson.Obj(
-      "kernel" -> env.kernel,
-      "hasBtf" -> env.hasBtf,
-      "capsEff" -> env.capsEff.toVector.sorted,
-      "kmemleakAvailable" -> env.kmemleakAvailable,
-      "unprivilegedBpfDisabled" -> env.unprivilegedBpfDisabled,
-      "externalTools" -> env.externalTools.toVector.sorted,
-      "verdict" -> verdict.toString,
-      "findings" -> findings
-    )
-    ujson.write(obj, indent = 2)
+    sb.append("  ]\n}")
+    sb.toString
 
   def toMarkdown(env: Env, fs: List[Finding], verdict: Verdict): String =
     val sb = new StringBuilder
