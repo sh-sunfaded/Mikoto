@@ -32,7 +32,7 @@
 - sbt 2.1.2 (ビルドツールは scala-cli との二択だが未決、現状 sbt)
 - GC: boehm 固定 (`SCALANATIVE_GC` / `nativeConfig.withGC("boehm")`。Immix/Commix のマルチスレッド heap corruption 回避)
 - C ライブラリ (本人許可済み 2026-12-11): libbpf をリンクして @extern で直叩き。`-lbpf -lelf -lz -lzstd`
-- JSON: 自前ミニ出力から開始 (ujson/upickle は後で差し替え可、未決)
+- JSON: ujson (upickle 4.4.3、MIT、Scala Native 0.5 対応) でレポート出力。2026-12-12 に自前ミニ出力から差し替え済み (pretty print は indent=2 で維持。e2e の grep 形式と整合)
 - テストフレームワーク: MUnit/ScalaCheck (ユニット)、実機 e2e は後述
 
 ### 3.1 Scala Native 固有の罠 (実装時の注意)
@@ -150,7 +150,7 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 ## 10. 未決
 
 1. ビルドツール: sbt 2.1.2 (現状) vs scala-cli
-2. JSON: 自前ミニ出力 (現状) vs ujson (upickle)
+2. ~~JSON: 自前ミニ出力 (現状) vs ujson (upickle)~~ → **決定済み**: ujson (upickle 4.4.3) 採用 (2026-12-12)
 3. 公式配布: 動的 (nix/FHS) vs 静的 musl
 4. ~~ライセンス NOTICE 同梱の最終確認~~ → **決定済み**: NOTICE.md を同梱 (v0.1.0、2026-12-12)
 5. trend サンプルの judge への受け渡し (Finding埋め込み vs 別チャネル)
@@ -164,4 +164,5 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: **全プロセス一括スキャン実装** (67fec76〜b79bf52): `scan` に --pid 無しで Target.AllProcesses (config pid=0)、シンボル還元は全 pid の maps 走査 + /proc/<pid>/exe 優先。拡張e2e PASS=15 FAIL=0、実機 scan-all で pid 付き検出を確認
 - 2026-12-12: 罠追加 — 埋め込み .o 肥大で単一 Array リテラルが 64KB <clinit> 制限に引っかかる → 8192B チャンク分割メソッド方式 (9f4fcd4)。doc コメント内の `/proc/*/maps` が `*/` で unclosed comment (b79bf52 で修正)。libc 誤認 (glibc ディレクトリ名に釣られ libpthread 採用) はファイル名ベース判定で修正 (74d1e91)
 - 2026-12-12: **リリース準備** (v0.1.0): NOTICE.md 同梱決定、CHANGELOG.md 追加、flake.nix (devShell) 追加、SPEC §7/§8/§10 更新。tag `v0.1.0` と GitHub Release の作成は権限の都合上手動で行う (リリースノートは CHANGELOG.md の v0.1.0 節を流用)
+- 2026-12-12: JSON 出力を自前ミニ実装から ujson (upickle 4.4.3、MIT) へ差し替え (Report.toJson、build.sbt に依存追加、NOTICE.md に upickle 追記)。ujson.write(indent=2) で e2e の `"key": value` 形式と整合維持。devhost で再ビルドして拡張e2e PASS=15 を回すのが残
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま
