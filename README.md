@@ -57,6 +57,21 @@ nix build github:sh-sunfaded/Mikoto#mikoto
 ./result/bin/mikoto probe
 ```
 
+コマンドとして常設するならプロファイルに入れます (2026-12-12 実機検証済み)。ローカルのクローンから入れる場合:
+
+```sh
+cd ~/Mikoto
+nix profile add .#mikoto
+mikoto probe
+```
+
+github から直接入れる場合は lock file が書けないため `--no-write-lock-file` が必要です:
+
+```sh
+nix profile add --no-write-lock-file github:sh-sunfaded/Mikoto#mikoto
+mikoto probe
+```
+
 パッケージは単一ネイティブバイナリを `result/bin/mikoto` に配置する (flake.nix の `packages`、autoPatchelfHook で libbpf/elfutils/zlib/zstd/boehmgc を自動解決)。
 sbt の依存は fixed-output derivation でオフライン取得する方式。初回ビルド時は依存ハッシュが未設定のため `hash mismatch` エラーに実ハッシュが表示されるので、表示された値を flake.nix の `sbtDeps.outputHash` に転記して再ビルドする。
 
