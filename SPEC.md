@@ -114,7 +114,8 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - ユーザランド側は allocs を読み、caller ごとに size を集約し、64KiB 未満は in-flight ノイズとして捨てる (ノイズ床。niri 実機検証で決定)
 - 旧「呼び出し元ごとの要求バイト総和 (gross)」方式は実プロセスで誤検出 (niri で 12.4MB/5s) したため廃止
 - pid フィルタ: config map の pid (0 = 全プロセス)。uprobe attach は pid=-1 (全プロセス) 固定で、BPF 側で絞る
-- シンボル還元: pid 指定時は exe ベース (maps の offset 0 行) から vaddr = caller - base - 1 を addr2line へ。全プロセス時は全 pid の maps を走査して caller を含むマッピングを探し (vaddr = addr - start + offset)、`/proc/<pid>/exe` を優先して addr2line にかける ((deleted) 対策)
+- シンボル還元: pid 指定時も全プロセス時も、caller を含むマッピングを探して vaddr = caller - start + offset - 1 を addr2line へ (exe のマッピングなら `/proc/<pid>/exe` を優先)、(deleted) 対策
+- 【罠】シンボル還元で「maps の offset 0 行の start = PIE の exe ベース」とみなして vaddr = caller - base - 1 とすると、非PIE バイナリでは offset 0 行の ELF vaddr が 0 でなく start 自身なので vaddr が狂い addr2line が ??:0 を返す。Fedora 45 (clang デフォルト非PIE) の実機検証で発覚し、2026-12-12 にマッピングの offset を織り込む方式へ修正 (e2b6b57)。PIE/非PIE 両対応
 - libc パス解決: maps の「ファイル名が libc で始まる行」だけを採用 (nix store のディレクトリ名 `glibc-2.44-57` に釣られて libpthread を誤認する罠あり、2026-12-12 修正)
 
 ## 6. 権限設計
@@ -163,6 +164,7 @@ judge 層は Detector に依存せず Finding の列だけを食う。検出器�
 - 2026-12-12: **未開放 (outstanding) 方式へ全面改訂** (c426137〜3da59b3): entry/uretprobe で ptr 記録、free で削除、caller 集約 + 64KiB ノイズ床。gross 方式は実機 niri で 12.4MB/5s の誤検出が出たため廃止。実機検証: niri=Clean exit=0、leaky=DefinitelySuspect exit=1 (sizeBytes=5242880, leaky.c:18)
 - 2026-12-12: **全プロセス一括スキャン実装** (67fec76〜b79bf52): `scan` に --pid 無しで Target.AllProcesses (config pid=0)、シンボル還元は全 pid の maps 走査 + /proc/<pid>/exe 優先。拡張e2e PASS=15 FAIL=0、実機 scan-all で pid 付き検出を確認
 - 2026-12-12: 罠追加 — 埋め込み .o 肥大で単一 Array リテラルが 64KB <clinit> 制限に引っかかる → 8192B チャンク分割メソッド方式 (9f4fcd4)。doc コメント内の `/proc/*/maps` が `*/` で unclosed comment (b79bf52 で修正)。libc 誤認 (glibc ディレクトリ名に釣られ libpthread 採用) はファイル名ベース判定で修正 (74d1e91)
-- 2026-12-12: **リリース準備** (v0.1.0): NOTICE.md 同梱決定、CHANGELOG.md 追加、flake.nix (devShell) 追加、SPEC §7/§8/§10 更新。tag `v0.1.0` と GitHub Release の作成は権限の都合上手動で行う (リリースノートは CHANGELOG.md の v0.1.0 節を流用)
+- 2026-12-12: **リリース準備** (v0.1.0): NOTICE.md 同梱決定、CHANGELOG.md 追加、flake.nix (devShell) 追加、SPEC §7/§8/§10 更新。tag `v0.1.0` + GitHub Release + バイナリ添付を完了、リリースバイナリで拡張e2e PASS=15 FAIL=0 を検収
+- 2026-12-12: **Fedora 45 実機検証** で非PIE起因のシンボル還元失敗を発見 (e2e PASS=12 FAIL=3、すべて ??:0)。e2b6b57 で vaddr 計算を非PIE対応に修正。Fedora では trend/scan ともに検出自体は正常 (DefinitelySuspect、sizeBytes=5242880)
 - 2026-12-12: JSON 出力を自前ミニ実装から ujson (upickle 4.4.3、MIT) へ差し替え (Report.toJson、build.sbt に依存追加、NOTICE.md に upickle 追記)。ujson.write(indent=2) で e2e の `"key": value` 形式と整合維持。devhost で再ビルドして拡張e2e PASS=15 を回すのが残
 - 残: kmemleak は debugfs 未マウント環境では不検出のまま
