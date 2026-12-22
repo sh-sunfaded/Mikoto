@@ -1,43 +1,45 @@
 # Mikoto
 
-「実行するだけで、現場のPC上の不自然なメモリ解放漏れをチェックする」ワンショット診断CLI。
+English | [日本語](README.ja.md)
 
-Linux のメモリリークを、環境に合わせて自動でフォールバックしながら検出し、1枚のレポートにまとめる。
-単一ネイティブバイナリで配布する (Scala Native 製)。
+A one-shot diagnostic CLI that, "just by running, checks for unnatural memory-release leaks on the PC in the field".
 
-## 使い方
+It detects Linux memory leaks, automatically falling back to fit the environment, and summarizes everything into a single report.
+Distributed as a single native binary (built with Scala Native).
+
+## Usage
 
 ```sh
-mikoto probe                          # この環境で何が使えるか (capability receipt)
-mikoto scan --pid 1234                # 指定PIDの未開放アロケーション (リーク候補) をスキャン
-mikoto scan                          # --pid 無しで全プロセス一括スキャン
-mikoto trend --pid 1234 --duration 60 # 60秒間サンプリングして RssAnon 傾き判定
-mikoto report                         # 直近の統合レポートを出力
+mikoto probe                          # What this environment can do (capability receipt)
+mikoto scan --pid 1234                # Scan unfreed allocations (leak candidates) for a given PID
+mikoto scan                          # Scan all processes at once without --pid
+mikoto trend --pid 1234 --duration 60 # Sample for 60 seconds and judge the RssAnon slope
+mikoto report                         # Output the latest consolidated report
 mikoto version
 ```
 
-レポートは Markdown と JSON の両方で出る。終了コードは 0=リークなし、1=リーク疑いあり、2=実行エラー。
+Reports are output in both Markdown and JSON. Exit codes: 0=no leaks, 1=suspected leak, 2=execution error.
 
-## 検出チェーン
+## Detection chain
 
-eBPF memleak (libbpf 直叩き優先、bpftrace 子プロセスはフォールバック) → kmemleak → smaps_rollup 傾き。
-どれが使えるかは `mikoto probe` が環境 (カーネルフラグ/BTF/権限/debugfs) から自動判定する。
+eBPF memleak (libbpf used directly first, bpftrace child process as fallback) → kmemleak → smaps_rollup slope.
+`mikoto probe` automatically determines which is usable from the environment (kernel flags/BTF/permissions/debugfs).
 
-### eBPF memleak の方式 (未開放 outstanding 方式、2026-12-12改訂)
+### eBPF memleak method (outstanding/unfreed approach, revised 2026-12-12)
 
-libc の `malloc` / `calloc` / `realloc` に entry uprobe と uretprobe を、`free` に uprobe を張る。
+Attach entry uprobes and uretrobes to libc's `malloc`/`calloc`/`realloc`, and an uprobe to `free`.
 
-- entry で要求サイズと呼び出し元リターンアドレスと pidtgid を pending に保存し、uretprobe で返り値 ptr が非0なら `allocs[ptr] = {size, caller, oldptr, pidtgid}` に記録
-- `free` (と realloc の旧 ptr) で `allocs` から削除
-- スキャン窓 (5秒) の最後に残ったものだけが「未開放 = リーク候補」。caller ごとに集約し、64KiB 未満は in-flight ノイズとして捨てる
+- At entry, save the requested size, caller return address, and pidtgid as pending; at the uretrobe, if the return value ptr is non-zero, record `allocs[ptr] = {size, caller, oldptr, pidtgid}`
+- Delete from `allocs` on `free` (and the old ptr of realloc)
+- Only those remaining at the end of the scan window (5 seconds) are "unfreed = leak candidates". Aggregated per caller; those under 64KiB are discarded as in-flight noise
 
-以前の「呼び出し元ごとの要求バイト総和 (gross)」方式は、実プロセス (niri) で alloc/free が高速に回るため 12MB/5s の誤検出を出したので廃止。
+The previous "total requested bytes per caller (gross)" method was abolished because it produced 12MB/5s false positives on a real process (niri) where alloc/free cycle quickly.
 
-レポートのスタックには `addr2line` で還元した `ファイル:行 (関数)` と `ptr=0x…` が付く。
+Report stacks carry `file:line (function)` reduced by `addr2line` and `ptr=0x…`.
 
-## 権限
+## Permissions
 
-eBPF を使うには CAP_BPF (+ CAP_PERFMON) が必要。非特権環境では自動でフォールバックまたは Clean 扱いになる (`probe` で確認できる)。systemd unit なら:
+Using eBPF requires CAP_BPF (+ CAP_PERFMON). In unprivileged environments it automatically falls back or is treated as Clean (check with `probe`). For a systemd unit:
 
 ```ini
 [Service]
@@ -45,19 +47,19 @@ AmbientCapability=CAP_BPF CAP_PERFMON
 CapabilityBoundingSet=CAP_BPF CAP_PERFMON
 ```
 
-## ビルド
+## Build
 
-Scala 3.9 LTS + Scala Native 0.5.13、sbt 2.1.2。詳細は [SPEC.md](SPEC.md) を参照。
-ビルド時に `memleak.bpf.c` を `clang -target bpf` で .o 化してバイナリに埋め込む (BPF バックエンド付き clang が必要)。
+Scala 3.9 LTS + Scala Native 0.5.13, sbt 2.1.2. See [SPEC.md](SPEC.md) for details.
+At build time `memleak.bpf.c` is compiled to a .o with `clang -target bpf` and embedded into the binary (requires clang with BPF backend).
 
-### NixOS / nix でのインストール
+### Installing on NixOS / nix
 
 ```sh
 nix build github:sh-sunfaded/Mikoto#mikoto
 ./result/bin/mikoto probe
 ```
 
-コマンドとして常設するならプロファイルに入れます (2026-12-12 実機検証済み)。ローカルのクローンから入れる場合:
+To keep it available as a command, add it to your profile (verified on real hardware 2026-12-12). To install from a local clone:
 
 ```sh
 cd ~/Mikoto
@@ -65,32 +67,29 @@ nix profile add .#mikoto
 mikoto probe
 ```
 
-github から直接入れる場合は lock file が書けないため `--no-write-lock-file` が必要です:
+When installing directly from GitHub, `--no-write-lock-file` is required because the lock file cannot be written:
 
 ```sh
 nix profile add --no-write-lock-file github:sh-sunfaded/Mikoto#mikoto
 mikoto probe
 ```
 
-パッケージは単一ネイティブバイナリを `result/bin/mikoto` に配置する (flake.nix の `packages`、autoPatchelfHook で libbpf/elfutils/zlib/zstd/boehmgc を自動解決)。
-sbt の依存は fixed-output derivation でオフライン取得する方式。初回ビルド時は依存ハッシュが未設定のため `hash mismatch` エラーに実ハッシュが表示されるので、表示された値を flake.nix の `sbtDeps.outputHash` に転記して再ビルドする。
+The package places the single native binary at `result/bin/mikoto` (flake.nix `packages`, libbpf/elfutils/zlib/zstd/boehmgc resolved automatically via autoPatchelfHook).
+sbt dependencies are fetched offline via a fixed-output derivation. On the first build the dependency hash is unset, so a `hash mismatch` error shows the actual hash; transcribe the shown value into `sbtDeps.outputHash` in flake.nix and rebuild.
 
-## テスト
+## Tests
 
-CI ではなく **実機 (devhost, NixOS) で仮想環境を立てて、わざとメモリリークを起こさせて検出する** 形を正本とする。
-手順は [test/e2e/DEVHOST.md](test/e2e/DEVHOST.md) を参照。
+The canonical form is **not CI, but setting up a virtual environment on real hardware (devhost, NixOS) and deliberately causing memory leaks to detect them**.
+See [test/e2e/DEVHOST.md](test/e2e/DEVHOST.md) for the procedure.
 
-- `test/e2e/run-e2e.sh` — 正本ランナー (probe/trend/scan の一括検収)
-- `test/e2e/run-e2e-extended.sh` — 拡張スイート 7ケース15チェック (malloc/calloc リーク検出、clean、pid フィルタ、存在しない pid、非特権 probe、全プロセス一括 scan)。2026-12-12 時点 **PASS=15 FAIL=0** で devhost (NixOS) と Fedora 45 (fc45) の両方で検収済み
-- 実機 (名前空間なし) でも検証済み: 非リークの niri は Clean exit=0、リークするプロセスは `leaky.c:18` を指して DefinitelySuspect exit=1
+- `test/e2e/run-e2e.sh` — canonical runner (bulk acceptance of probe/trend/scan)
+- `test/e2e/run-e2e-extended.sh` — extended suite, 7 cases 15 checks (malloc/calloc leak detection, clean, pid filter, nonexistent pid, unprivileged probe, all-process scan). As of 2026-12-12 **PASS=15 FAIL=0**, accepted on both devhost (NixOS) and Fedora 45 (fc45)
+- Also verified on real hardware (no namespaces): non-leaking niri exits Clean exit=0, leaking processes point to `leaky.c:18` with DefinitelySuspect exit=1
 
-## 全プロセス一括スキャン
+## All-process batch scan
 
-`scan` に `--pid` を付けないと全プロセスを対象にする。内部では config の pid を 0 (フィルタ無効) にし、
-uprobe は libc ファイルに張るだけなので全プロセスに効く。スタック還元は alloc レコードに記録した pidtgid から
-還元元プロセスを特定し (`/proc/<pid>/maps` のマッピング + ELF のベース vaddr を織り込んだ vaddr 計算)、
-`addr2line` にかける (pid 付きで出力される)。
+Without `--pid`, `scan` targets all processes. Internally it sets the config pid to 0 (filter disabled), and since uprobes are attached only to the libc file, they work on all processes. Stack reduction identifies the source process from the pidtgid recorded in the alloc record (via `/proc/<pid>/maps` mappings + vaddr calculation incorporating the ELF base vaddr), and feeds it to `addr2line` (output with pid).
 
-## ライセンス
+## License
 
-LGPL-3.0-only ([LICENSE](LICENSE))。MPL 表記は誤りであり採用しない。
+LGPL-3.0-only ([LICENSE](LICENSE)). The MPL notation is incorrect and is not adopted.
